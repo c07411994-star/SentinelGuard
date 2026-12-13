@@ -21,18 +21,20 @@ jobs:
         with:
           dotnet-version: '9.0.x'
 
-      - name: Publish Single-File SentinelGuard.exe
+      - name: Publish Clean SentinelGuard App Bundle
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          $ver = if ($tag -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "1.0.0" }
+          $ver = if ($tag -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "1.0.2" }
           dotnet publish SentinelGuard.UI\SentinelGuard.UI.csproj `
             -c Release -r win-x64 --self-contained false `
-            -p:PublishSingleFile=true -p:DebugType=none `
+            -p:PublishSingleFile=false -p:DebugType=none `
             -p:_RequiresILLinkPack=false -p:Version=$ver `
-            -o release_out
-          $hash = (Get-FileHash "release_out\SentinelGuard.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -Path "release_out\SentinelGuard.exe.sha256" -Value "$hash  SentinelGuard.exe" -Encoding ASCII
+            -o release_stage
+          New-Item -ItemType Directory -Force -Path release_out | Out-Null
+          Compress-Archive -Path "release_stage\SentinelGuard.exe","release_stage\SentinelGuard.dll","release_stage\SentinelGuard.Core.dll","release_stage\SentinelGuard.deps.json","release_stage\SentinelGuard.runtimeconfig.json" -DestinationPath "release_out\SentinelGuard-app.zip" -Force
+          $hash = (Get-FileHash "release_out\SentinelGuard-app.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "release_out\SentinelGuard-app.zip.sha256" -Value "$hash  SentinelGuard-app.zip" -Encoding ASCII
 
       - name: Upload GitHub Release Assets
         uses: softprops/action-gh-release@v2
@@ -40,5 +42,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            release_out/SentinelGuard.exe
-            release_out/SentinelGuard.exe.sha256
+            release_out/SentinelGuard-app.zip
+            release_out/SentinelGuard-app.zip.sha256

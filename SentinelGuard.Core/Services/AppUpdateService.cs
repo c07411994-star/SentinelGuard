@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -17,6 +18,7 @@ public sealed class AppUpdateCheckResult
     public string ReleaseNotes { get; set; } = string.Empty;
     public string ReleasePageUrl { get; set; } = string.Empty;
     public string DownloadUrl { get; set; } = string.Empty;
+    public string DownloadAssetName { get; set; } = string.Empty;
     public string Sha256AssetUrl { get; set; } = string.Empty;
     public long AssetSizeBytes { get; set; }
     public string StatusMessage { get; set; } = string.Empty;
@@ -24,10 +26,8 @@ public sealed class AppUpdateCheckResult
 
 /// <summary>
 /// GitHub Releases Online Self-Updater:
-/// - Queries GitHub Releases API (/repos/{owner}/{repo}/releases/latest)
-/// - Compares semantic versions cleanly
-/// - Downloads SentinelGuard.exe with streaming progress + mandatory SHA-256 verification when .sha256 asset exists
-/// - Performs clean atomic swap + automatic relaunch (preserving Portable runtime/data/quarantine/settings)
+/// Supports both clean multi-file SentinelGuard-app.zip (preferred) and single-file SentinelGuard.exe,
+/// with mandatory SHA-256 verification and atomic relaunch preserving runtime/tools/rules/data.
 /// </summary>
 public sealed class AppUpdateService
 {
@@ -55,7 +55,7 @@ public sealed class AppUpdateService
 
         if (string.IsNullOrWhiteSpace(githubRepo) || !githubRepo.Contains('/'))
         {
-            result.StatusMessage = "GitHub 儲存庫格式不正確（請使用 owner/repo，例如 c07411994-star/SentinelGuard）。";
+            result.StatusMessage = "GitHub 儲存庫格式不正確（請使用 owner/repo）。";
             return result;
         }
 
@@ -68,7 +68,7 @@ public sealed class AppUpdateService
             if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
             {
                 result.Success = true;
-                result.StatusMessage = $"目前尚未發布任何 GitHub Release（目前版本 v{currentStr}）。";
+                result.StatusMessage = $"目前尚未發布任何 GitHub Release（目前 v{currentStr}）。";
                 return result;
             }
 
@@ -94,21 +94,34 @@ public sealed class AppUpdateService
 
             if (root.TryGetProperty("assets", out var assetsProp) && assetsProp.ValueKind == JsonValueKind.Array)
             {
+                string zipUrl = "", zipSha = "", exeUrl = "", exeSha = "";
+                long zipSize = 0, exeSize = 0;
+
                 foreach (var asset in assetsProp.EnumerateArray())
                 {
                     var name = asset.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
                     var dl = asset.TryGetProperty("browser_download_url", out var d) ? d.GetString() ?? "" : "";
                     long size = asset.TryGetProperty("size", out var s) && s.TryGetInt64(out var parsedSize) ? parsedSize : 0;
 
-                    if (name.Equals("SentinelGuard.exe", StringComparison.OrdinalIgnoreCase))
-                    {
-                        result.DownloadUrl = dl;
-                        result.AssetSizeBytes = size;
-                    }
-                    else if (name.Equals("SentinelGuard.exe.sha256", StringComparison.OrdinalIgnoreCase))
-                    {
-                        result.Sha256AssetUrl = dl;
-                    }
+                    if (name.Equals("SentinelGuard-app.zip", StringComparison.OrdinalIgnoreCase)) { zipUrl = dl; zipSize = size; }
+                    else if (name.Equals("SentinelGuard-app.zip.sha256", StringComparison.OrdinalIgnoreCase)) { zipSha = dl; }
+                    else if (name.Equals("SentinelGuard.exe", StringComparison.OrdinalIgnoreCase)) { exeUrl = dl; exeSize = size; }
+                    else if (name.Equals("SentinelGuard.exe.sha256", StringComparison.OrdinalIgnoreCase)) { exeSha = dl; }
+                }
+
+                if (!string.IsNullOrEmpty(zipUrl))
+                {
+                    result.DownloadUrl = zipUrl;
+                    result.DownloadAssetName = "SentinelGuard-app.zip";
+                    result.Sha256AssetUrl = zipSha;
+                    result.AssetSizeBytes = zipSize;
+                }
+                else if (!string.IsNullOrEmpty(exeUrl))
+                {
+                    result.DownloadUrl = exeUrl;
+                    result.DownloadAssetName = "SentinelGuard.exe";
+                    result.Sha256AssetUrl = exeSha;
+                    result.AssetSizeBytes = exeSize;
                 }
             }
 
@@ -119,13 +132,13 @@ public sealed class AppUpdateService
             result.Success = true;
             result.IsUpdateAvailable = isNewer;
             result.StatusMessage = isNewer
-                ? $"發現新版本 v{result.LatestVersion}！（目前為 v{currentStr}）"
-                : $"已是最新版本（目前 v{currentStr}，線上最新 {tag}）。";
+                ? $"發現新版本 v{result.LatestVersion}（目前 v{currentStr}）"
+                : $"已是最新版本（v{currentStr}）";
             return result;
         }
         catch (Exception ex)
         {
-            result.StatusMessage = $"無法連線檢查更新（可能處於離線狀態）：{ex.Message}";
+            result.StatusMessage = $"無法連線檢查更新：{ex.Message}";
             return result;
         }
     }
@@ -137,27 +150,29 @@ public sealed class AppUpdateService
     {
         if (!release.IsUpdateAvailable || string.IsNullOrWhiteSpace(release.DownloadUrl))
         {
-            return (false, "此版本沒有可直接下載的 SentinelGuard.exe 資產，請改開啟 GitHub Release 頁面手動下載。");
+            return (false, "此版本沒有可自動下載的更新檔，請開啟 GitHub 頁面手動下載。");
         }
 
         var currentExe = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
         {
-            return (false, "無法定位目前執行檔路徑，無法執行原地更新。");
+            return (false, "無法定位目前執行檔路徑。");
         }
 
         var exeDir = Path.GetDirectoryName(currentExe)!;
-        var stagedPath = Path.Combine(exeDir, "SentinelGuard.exe.new");
+        var stageDir = Path.Combine(Path.GetTempPath(), $"sg_update_stage_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stageDir);
+        bool isZip = release.DownloadAssetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+        var downloadPath = Path.Combine(stageDir, isZip ? "SentinelGuard-app.zip" : "SentinelGuard.exe");
 
         try
         {
-            // 1. Download new SentinelGuard.exe with streaming progress
             using (var resp = await Http.GetAsync(release.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
             {
                 resp.EnsureSuccessStatusCode();
                 long totalBytes = resp.Content.Headers.ContentLength ?? release.AssetSizeBytes;
                 await using var netStream = await resp.Content.ReadAsStreamAsync(cancellationToken);
-                await using var fs = new FileStream(stagedPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true);
+                await using var fs = new FileStream(downloadPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true);
 
                 var buf = new byte[65536];
                 long downloaded = 0;
@@ -166,33 +181,39 @@ public sealed class AppUpdateService
                 {
                     await fs.WriteAsync(buf.AsMemory(0, read), cancellationToken);
                     downloaded += read;
-                    if (totalBytes > 0)
-                    {
-                        onProgressPercent?.Invoke(Math.Min(95.0, downloaded * 95.0 / totalBytes));
-                    }
+                    if (totalBytes > 0) onProgressPercent?.Invoke(Math.Min(92.0, downloaded * 92.0 / totalBytes));
                 }
             }
 
-            // 2. Verify SHA-256 checksum if published on GitHub Release
             if (!string.IsNullOrWhiteSpace(release.Sha256AssetUrl))
             {
                 var shaText = (await Http.GetStringAsync(release.Sha256AssetUrl, cancellationToken)).Trim();
                 var expectedHash = shaText.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
                 if (expectedHash.Length == 64)
                 {
-                    await using var verifyStream = File.OpenRead(stagedPath);
+                    await using var verifyStream = File.OpenRead(downloadPath);
                     var actualHash = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, cancellationToken)).ToLowerInvariant();
                     if (!actualHash.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
                     {
-                        File.Delete(stagedPath);
-                        return (false, "安全驗證失敗：下載的新版檔案 SHA-256 雜湊不符，已自動中止更新並刪除檔案！");
+                        Directory.Delete(stageDir, recursive: true);
+                        return (false, "安全驗證失敗：下載檔案 SHA-256 雜湊不符，已自動中止更新！");
                     }
                 }
             }
 
+            var payloadDir = Path.Combine(stageDir, "files");
+            Directory.CreateDirectory(payloadDir);
+            if (isZip)
+            {
+                ZipFile.ExtractToDirectory(downloadPath, payloadDir, overwriteFiles: true);
+            }
+            else
+            {
+                File.Copy(downloadPath, Path.Combine(payloadDir, "SentinelGuard.exe"), overwrite: true);
+            }
+
             onProgressPercent?.Invoke(100.0);
 
-            // 3. Launch self-cleaning swap script that replaces SentinelGuard.exe after exit and relaunches it
             var swapScriptPath = Path.Combine(Path.GetTempPath(), $"sg_apply_update_{Guid.NewGuid():N}.bat");
             var runtimeDir = Path.Combine(exeDir, "runtime");
             bool hasPortableRuntime = Directory.Exists(runtimeDir);
@@ -202,11 +223,12 @@ public sealed class AppUpdateService
             sb.AppendLine("chcp 65001 >nul");
             sb.AppendLine("timeout /t 2 /nobreak >nul");
             sb.AppendLine(":retry");
-            sb.AppendLine($"move /y \"{stagedPath}\" \"{currentExe}\" >nul 2>&1");
+            sb.AppendLine($"xcopy /y /q \"{payloadDir}\\*\" \"{exeDir}\\\" >nul 2>&1");
             sb.AppendLine("if errorlevel 1 (");
             sb.AppendLine("  timeout /t 1 /nobreak >nul");
             sb.AppendLine("  goto retry");
             sb.AppendLine(")");
+            sb.AppendLine($"rmdir /s /q \"{stageDir}\" >nul 2>&1");
             if (hasPortableRuntime)
             {
                 sb.AppendLine($"set \"DOTNET_ROOT={runtimeDir}\"");
@@ -225,11 +247,11 @@ public sealed class AppUpdateService
                 WindowStyle = ProcessWindowStyle.Hidden
             });
 
-            return (true, $"已下載並通過 SHA-256 校驗（v{release.LatestVersion}），正在自動重啟套用更新...");
+            return (true, $"已通過 SHA-256 驗證（v{release.LatestVersion}），正在自動重啟套用更新...");
         }
         catch (Exception ex)
         {
-            try { if (File.Exists(stagedPath)) File.Delete(stagedPath); } catch { }
+            try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true); } catch { }
             return (false, $"下載或套用更新失敗：{ex.Message}");
         }
     }

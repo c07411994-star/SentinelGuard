@@ -12,11 +12,12 @@ Stop-Process -Name SentinelGuard -ErrorAction SilentlyContinue
 Stop-Process -Name clamd -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 600
 
-Write-Host "=== 2. 編譯發布單一執行檔 SentinelGuard.exe ==="
-$publishDir = Join-Path $ProjectRoot "publish"
+Write-Host "=== 2. 編譯發布 SentinelGuard (含原生盾牌圖示，避開單檔加殼誤報) ==="
+$publishDir = Join-Path $ProjectRoot "publish_clean"
+if (Test-Path $publishDir) { Remove-Item -Path $publishDir -Recurse -Force -ErrorAction SilentlyContinue }
 dotnet publish (Join-Path $ProjectRoot "SentinelGuard.UI\SentinelGuard.UI.csproj") `
     -c Release -r win-x64 --self-contained false `
-    -p:PublishSingleFile=true -p:DebugType=none -p:_RequiresILLinkPack=false `
+    -p:PublishSingleFile=false -p:DebugType=none -p:_RequiresILLinkPack=false `
     -o $publishDir
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 
@@ -35,8 +36,15 @@ $dirs = @(
 )
 foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 
-# Main executable + portable flag
-Copy-Item (Join-Path $publishDir "SentinelGuard.exe") (Join-Path $OutputRoot "SentinelGuard.exe") -Force
+# Core app binaries (clean multi-file .NET 9 build with native embedded shield icon) + portable flag
+foreach ($f in @("SentinelGuard.exe", "SentinelGuard.dll", "SentinelGuard.Core.dll", "SentinelGuard.deps.json", "SentinelGuard.runtimeconfig.json")) {
+    $srcFile = Join-Path $publishDir $f
+    if (Test-Path $srcFile) { Copy-Item $srcFile (Join-Path $OutputRoot $f) -Force }
+}
+$icoSrc = Join-Path $ProjectRoot "SentinelGuard.UI\Assets\SentinelGuard.ico"
+if (Test-Path $icoSrc) {
+    Copy-Item $icoSrc (Join-Path $OutputRoot "SentinelGuard.ico") -Force
+}
 Set-Content -Path (Join-Path $OutputRoot "portable.flag") -Value "SentinelGuard Portable Mode Enabled" -Encoding UTF8
 
 # Rules
@@ -101,6 +109,19 @@ set "DOTNET_MULTILEVEL_LOOKUP=0"
 start "" "%BASE%SentinelGuard.exe"
 '@
 Set-Content -Path (Join-Path $OutputRoot "啟動_SentinelGuard.bat") -Value $batContent -Encoding ASCII
+
+# Create a ready-to-use Windows shortcut with our unified shield icon
+try {
+    $ws = New-Object -ComObject WScript.Shell
+    $lnk = $ws.CreateShortcut((Join-Path $OutputRoot "SentinelGuard 啟動捷徑.lnk"))
+    $lnk.TargetPath = "%ComSpec%"
+    $lnk.Arguments = '/c "啟動_SentinelGuard.bat"'
+    $lnk.WorkingDirectory = ""
+    $lnk.WindowStyle = 7
+    $lnk.IconLocation = (Join-Path $OutputRoot "SentinelGuard.ico") + ",0"
+    $lnk.Description = "啟動 SentinelGuard 隨身移動版（使用私有 .NET 9 環境）"
+    $lnk.Save()
+} catch {}
 
 # Portable README
 $readme = @'
