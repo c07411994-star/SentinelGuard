@@ -1,0 +1,27 @@
+# .NET build artifacts
+bin/
+obj/
+publish/
+*.user
+*.suo
+*.pdb
+.vs/
+
+# SentinelGuard runtime & local user data (never commit user caches, quarantine blobs, or huge ClamAV DBs)
+data/
+tools/
+runtime/
+*.yarc
+*.sgq
+*.cvd
+*.cld
+*.log
+settings.json
+scan_cache.json
+firewall_rules.json
+network_blocklist.txt
+portable.flag
+
+# Packaged outputs
+SentinelGuard-Portable/
+*.zip

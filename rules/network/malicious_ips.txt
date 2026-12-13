@@ -1,0 +1,9 @@
+# SentinelGuard Bundled Offline Malicious C2 / Threat IP Seed List
+# Online updates automatically merge abuse.ch Feodo Tracker & Emerging Threats lists into data/network_blocklist.txt
+# Format: <IPv4> # <Reason/Family>
+203.0.113.66 # SentinelGuard-Simulated-C2-Test (RFC 5737 Safe Test Indicator)
+185.220.101.1 # Known-Malicious-Exit-Indicator
+45.155.205.233 # Known-Scanner-C2-Indicator
+194.26.135.88 # Known-Botnet-C2-Indicator
+103.27.109.217 # Known-Malware-Dropper-IP
+91.240.118.172 # Known-C2-Indicator

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\rules\yara\sentinel_core.yar" LogicalName="SentinelGuard.Core.DefaultRules.sentinel_core.yar" />
+    <EmbeddedResource Include="..\rules\sigma\windows_behavior_rules.json" LogicalName="SentinelGuard.Core.DefaultRules.windows_behavior_rules.json" />
+    <EmbeddedResource Include="..\rules\network\malicious_ips.txt" LogicalName="SentinelGuard.Core.DefaultRules.malicious_ips.txt" />
+  </ItemGroup>
+
+</Project>

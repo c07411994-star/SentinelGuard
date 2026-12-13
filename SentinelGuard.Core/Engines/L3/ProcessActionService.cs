@@ -1,0 +1,124 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace SentinelGuard.Core.Engines.L3;
+
+/// <summary>
+/// Safe Process Response Actions (Suspend / Resume / Terminate) with critical OS process guardrails.
+/// </summary>
+public static class ProcessActionService
+{
+    private const uint PROCESS_SUSPEND_RESUME = 0x0800;
+
+    private static readonly HashSet<string> ProtectedSystemProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "System", "Registry", "smss", "csrss", "wininit", "services", "lsass",
+        "winlogon", "svchost", "dwm", "explorer", "MsMpEng", "NisSrv", "SentinelGuard.UI"
+    };
+
+    public static (bool Success, string Message) SuspendProcess(int pid)
+    {
+        if (!ValidateTarget(pid, out var processName, out var error))
+            return (false, error);
+
+        IntPtr hProc = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid);
+        if (hProc == IntPtr.Zero)
+        {
+            return (false, $"無法開啟行程 {processName} (PID {pid})，可能需要以系統管理員身分執行。");
+        }
+
+        try
+        {
+            int status = NtSuspendProcess(hProc);
+            return status == 0
+                ? (true, $"已成功凍結行程 {processName} (PID {pid})。")
+                : (false, $"凍結行程失敗 (NTSTATUS: 0x{status:X8})。");
+        }
+        finally
+        {
+            CloseHandle(hProc);
+        }
+    }
+
+    public static (bool Success, string Message) ResumeProcess(int pid)
+    {
+        if (!ValidateTarget(pid, out var processName, out var error))
+            return (false, error);
+
+        IntPtr hProc = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid);
+        if (hProc == IntPtr.Zero)
+        {
+            return (false, $"無法開啟行程 {processName} (PID {pid})，可能需要以系統管理員身分執行。");
+        }
+
+        try
+        {
+            int status = NtResumeProcess(hProc);
+            return status == 0
+                ? (true, $"已恢復執行行程 {processName} (PID {pid})。")
+                : (false, $"恢復行程失敗 (NTSTATUS: 0x{status:X8})。");
+        }
+        finally
+        {
+            CloseHandle(hProc);
+        }
+    }
+
+    public static (bool Success, string Message) TerminateProcess(int pid)
+    {
+        if (!ValidateTarget(pid, out var processName, out var error))
+            return (false, error);
+
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            proc.Kill(entireProcessTree: true);
+            return (true, $"已強制終止行程樹 {processName} (PID {pid})。");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"終止行程失敗: {ex.Message}");
+        }
+    }
+
+    private static bool ValidateTarget(int pid, out string processName, out string error)
+    {
+        processName = string.Empty;
+        error = string.Empty;
+
+        if (pid <= 4 || pid == Environment.ProcessId)
+        {
+            error = "拒絕操作系統核心或 SentinelGuard 自身行程。";
+            return false;
+        }
+
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            processName = proc.ProcessName;
+            if (ProtectedSystemProcesses.Contains(processName))
+            {
+                error = $"安全防護攔截：禁止對關鍵系統行程 ({processName}) 執行凍結或終止操作。";
+                return false;
+            }
+            return true;
+        }
+        catch
+        {
+            error = $"找不到 PID {pid}，該行程可能已經結束。";
+            return false;
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtSuspendProcess(IntPtr processHandle);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtResumeProcess(IntPtr processHandle);
+}

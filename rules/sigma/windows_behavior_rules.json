@@ -1,0 +1,93 @@
+[
+  {
+    "Id": "SG-SIGMA-001",
+    "Name": "Office 軟體啟動可疑系統殼層 (Macro Dropper)",
+    "MitreTechnique": "T1566.001 / T1059",
+    "Severity": 4,
+    "Description": "偵測到 Word/Excel/PowerPoint 等文件軟體直接啟動 cmd、PowerShell、mshta 或腳本引擎，為常見惡意巨集攻擊行為。",
+    "EventIds": [1],
+    "ParentImageContainsAny": ["winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "onenote.exe"],
+    "ImageContainsAny": ["cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe"],
+    "CommandLineContainsAny": [],
+    "CommandLineContainsAll": [],
+    "TargetObjectContainsAny": []
+  },
+  {
+    "Id": "SG-SIGMA-002",
+    "Name": "PowerShell 混淆或遠端載入執行",
+    "MitreTechnique": "T1059.001",
+    "Severity": 3,
+    "Description": "偵測到 PowerShell 使用 Base64 編碼參數、隱藏視窗或直接下載並執行遠端腳本。",
+    "EventIds": [1],
+    "ParentImageContainsAny": [],
+    "ImageContainsAny": ["powershell.exe", "pwsh.exe"],
+    "CommandLineContainsAny": ["-encodedcommand", " -enc ", "downloadstring", "frombase64string", "amsiinitfailed", "invoke-expression"],
+    "CommandLineContainsAll": [],
+    "TargetObjectContainsAny": []
+  },
+  {
+    "Id": "SG-SIGMA-003",
+    "Name": "勒索軟體特徵：刪除系統陰影複製 (Shadow Copies)",
+    "MitreTechnique": "T1490",
+    "Severity": 4,
+    "Description": "偵測到嘗試刪除 Windows Volume Shadow Copies 或停用系統還原功能，極高機率為勒索軟體加密前置動作。",
+    "EventIds": [1],
+    "ParentImageContainsAny": [],
+    "ImageContainsAny": ["vssadmin.exe", "wmic.exe", "bcdedit.exe", "wbadmin.exe", "powershell.exe", "cmd.exe"],
+    "CommandLineContainsAny": ["delete shadows", "shadowcopy delete", "recoveryenabled no", "delete catalog -quiet", "win32_shadowcopy"],
+    "CommandLineContainsAll": [],
+    "TargetObjectContainsAny": []
+  },
+  {
+    "Id": "SG-SIGMA-004",
+    "Name": "嘗試停用或排除 Windows Defender 防護",
+    "MitreTechnique": "T1562.001",
+    "Severity": 4,
+    "Description": "偵測到行程嘗試透過 PowerShell 指令關閉即時監控或將路徑加入 Defender 排除清單。",
+    "EventIds": [1],
+    "ParentImageContainsAny": [],
+    "ImageContainsAny": ["powershell.exe", "pwsh.exe", "cmd.exe"],
+    "CommandLineContainsAny": ["disablerealtimemonitoring", "add-mppreference", "exclusionpath", "disableioavprotection"],
+    "CommandLineContainsAll": [],
+    "TargetObjectContainsAny": []
+  },
+  {
+    "Id": "SG-SIGMA-005",
+    "Name": "LOLBin 異常下載與遠端執行 (Certutil / MSHTA / Regsvr32)",
+    "MitreTechnique": "T1218",
+    "Severity": 3,
+    "Description": "偵測到內建系統工具（LOLBins）被用於下載外部檔案或執行遠端腳本。",
+    "EventIds": [1],
+    "ParentImageContainsAny": [],
+    "ImageContainsAny": ["certutil.exe", "mshta.exe", "regsvr32.exe", "bitsadmin.exe"],
+    "CommandLineContainsAny": ["-urlcache", "http://", "https://", "javascript:", "scrobj.dll"],
+    "CommandLineContainsAll": [],
+    "TargetObjectContainsAny": []
+  },
+  {
+    "Id": "SG-SIGMA-006",
+    "Name": "機碼開機自啟項寫入 (Registry Persistence)",
+    "MitreTechnique": "T1547.001",
+    "Severity": 2,
+    "Description": "透過 Sysmon Event ID 13 偵測到寫入 Windows CurrentVersion Run / RunOnce 開機自動啟動機碼。",
+    "EventIds": [13],
+    "ParentImageContainsAny": [],
+    "ImageContainsAny": [],
+    "CommandLineContainsAny": [],
+    "CommandLineContainsAll": [],
+    "TargetObjectContainsAny": ["\\CurrentVersion\\Run\\", "\\CurrentVersion\\RunOnce\\"]
+  },
+  {
+    "Id": "SG-SIGMA-007",
+    "Name": "可疑讀取 LSASS 認證記憶體 (Credential Access)",
+    "MitreTechnique": "T1003.001",
+    "Severity": 4,
+    "Description": "透過 Sysmon Event ID 10 偵測到非系統程序存取 lsass.exe 記憶體空間，可能涉及竊取登入憑證。",
+    "EventIds": [10],
+    "ParentImageContainsAny": [],
+    "ImageContainsAny": [],
+    "CommandLineContainsAny": [],
+    "CommandLineContainsAll": [],
+    "TargetObjectContainsAny": ["\\lsass.exe"]
+  }
+]

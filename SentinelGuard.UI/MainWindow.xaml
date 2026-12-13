@@ -1,0 +1,817 @@
+<Window x:Class="SentinelGuard.UI.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="SentinelGuard"
+        Height="790" Width="1240" MinHeight="660" MinWidth="1040"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource BgCanvas}"
+        Closing="Window_Closing">
+
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="232"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- ==================== LEFT SIDEBAR ==================== -->
+        <Border Grid.Column="0" Background="{StaticResource BgSidebar}" BorderBrush="{StaticResource BorderHairline}" BorderThickness="0,0,1,0">
+            <DockPanel LastChildFill="True">
+                <!-- Brand Identity (Clean, no ALL-CAPS eyebrow) -->
+                <Grid DockPanel.Dock="Top" Margin="18,22,18,18">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" Width="34" Height="34" CornerRadius="9" Background="{StaticResource AccentPrimary}" Margin="0,0,11,0">
+                        <Viewbox Width="19" Height="19">
+                            <Path Data="M12,2 L20,5.5 L20,11.5 C20,16.5 16.5,20.8 12,22 C7.5,20.8 4,16.5 4,11.5 L4,5.5 Z M9,12 L11.2,14.2 L15.5,9.5"
+                                  Stroke="White" StrokeThickness="2" Fill="Transparent"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                  Width="24" Height="24"/>
+                        </Viewbox>
+                    </Border>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="SentinelGuard" FontSize="16" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
+                        <TextBlock x:Name="BrandSubtitle" Text="本機多引擎防護" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,1,0,0"/>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Bottom System Tray Control & Privacy Footnote -->
+                <StackPanel DockPanel.Dock="Bottom" Margin="14,8,14,16">
+                    <Button Style="{StaticResource SecondaryButton}" Margin="0,0,0,12" Padding="12,8" Click="BtnMinimizeToTray_Click">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Viewbox Width="15" Height="15" Margin="0,0,8,0">
+                                <Path Data="M4,18 L20,18 M12,4 L12,14 M8,10 L12,14 L16,10"
+                                      Stroke="#9CA3B5" StrokeThickness="1.9" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                      Width="24" Height="24"/>
+                            </Viewbox>
+                            <TextBlock Text="縮小至系統匣" FontSize="12.5" Foreground="{StaticResource TextPrimary}"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Border BorderBrush="{StaticResource BorderHairline}" BorderThickness="0,1,0,0" Padding="4,10,4,0">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Ellipse Width="7" Height="7" Fill="{StaticResource StatusSafe}" Margin="0,0,7,0"/>
+                                <TextBlock Text="與 Defender 並行防護" FontSize="12" FontWeight="Medium" Foreground="{StaticResource TextPrimary}"/>
+                            </StackPanel>
+                            <TextBlock Text="預設本機運算，不上傳任何檔案。" FontSize="11.5" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Navigation Menu (Clean spacing & hairline divider, zero low-contrast kickers) -->
+                <StackPanel Margin="0,4,0,0">
+                    <RadioButton x:Name="NavDashboard" Style="{StaticResource NavButton}" Content="總覽" IsChecked="True" Checked="Nav_Checked"
+                                 Tag="M3,12 L12,3 L21,12 M5,10 L5,20 L10,20 L10,14 L14,14 L14,20 L19,20 L19,10"/>
+
+                    <RadioButton x:Name="NavScanner" Style="{StaticResource NavButton}" Content="檔案掃描" Checked="Nav_Checked"
+                                 Tag="M11,4 A7,7 0 1,0 11,18 A7,7 0 1,0 11,4 Z M20,20 L16,16"/>
+
+                    <RadioButton x:Name="NavRealtime" Style="{StaticResource NavButton}" Content="即時資料夾防護" Checked="Nav_Checked"
+                                 Tag="M13,2 L4,14 L11,14 L10,22 L20,10 L13,10 Z"/>
+
+                    <RadioButton x:Name="NavBehavior" Style="{StaticResource NavButton}" Content="行為監控" Checked="Nav_Checked"
+                                 Tag="M3,12 L7,12 L10,5 L14,19 L17,12 L21,12"/>
+
+                    <RadioButton x:Name="NavNetwork" Style="{StaticResource NavButton}" Content="網路連線監控" Checked="Nav_Checked"
+                                 Tag="M12,2 A10,10 0 1,0 12,22 A10,10 0 1,0 12,2 Z M2,12 L22,12 M12,2 C15,5.5 15,18.5 12,22 C9,18.5 9,5.5 12,2"/>
+
+                    <Border Height="1" Background="{StaticResource BorderHairline}" Margin="16,12"/>
+
+                    <RadioButton x:Name="NavQuarantine" Style="{StaticResource NavButton}" Content="隔離保險庫" Checked="Nav_Checked"
+                                 Tag="M6,11 L18,11 L18,20 L6,20 Z M8,11 L8,7 A4,4 0 0,1 16,7 L16,11"/>
+
+                    <RadioButton x:Name="NavSettings" Style="{StaticResource NavButton}" Content="引擎與設定" Checked="Nav_Checked"
+                                 Tag="M12,8 A4,4 0 1,0 12,16 A4,4 0 1,0 12,8 Z M12,2 L12,4 M12,20 L12,22 M4.9,4.9 L6.3,6.3 M17.7,17.7 L19.1,19.1 M2,12 L4,12 M20,12 L22,12 M4.9,19.1 L6.3,17.7 M17.7,6.3 L19.1,4.9"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- ==================== MAIN WORKSPACE ==================== -->
+        <Grid Grid.Column="1" Margin="28,24,28,24">
+
+            <!-- ========== 1. DASHBOARD VIEW (OPERATE MODE — UNIFIED CONSOLE) ========== -->
+            <ScrollViewer x:Name="ViewDashboard" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <!-- Top Protection Status Header (No giant decorative gradient box) -->
+                    <Grid Margin="0,0,0,20">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Border x:Name="DashHeroShieldBg" Grid.Column="0" Width="46" Height="46" CornerRadius="11"
+                                Background="#102C28" BorderBrush="#1F5C52" BorderThickness="1" Margin="0,0,15,0" VerticalAlignment="Center">
+                            <Viewbox Width="23" Height="23">
+                                <Path x:Name="DashHeroShieldIcon"
+                                      Data="M12,2 L20,5.5 L20,11.5 C20,16.5 16.5,20.8 12,22 C7.5,20.8 4,16.5 4,11.5 L4,5.5 Z M8.5,12 L11,14.5 L15.8,9.2"
+                                      Stroke="#34D399" StrokeThickness="2" Fill="Transparent"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                      Width="24" Height="24"/>
+                            </Viewbox>
+                        </Border>
+
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock x:Name="DashHeroTitle" Text="系統防護運作中" FontSize="20" FontWeight="Bold"/>
+                            <TextBlock x:Name="DashHeroSubtitle" Text="即時資料夾監控與行為偵測已啟用，準備好隨時進行掃描。"
+                                       FontSize="13" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0"/>
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+                            <Button Content="立即快速掃描" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="BtnQuickScanFromDash_Click"/>
+                            <Button Content="安全自測" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnRunSelfTest_Click"/>
+                            <Button Content="重新整理" Style="{StaticResource SecondaryButton}" Click="BtnRefreshStatus_Click"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Unified 4-Metric Telemetry Bar (Single container with hairline dividers — zero card soup) -->
+                    <Border Style="{StaticResource SurfacePanel}" Padding="0" Margin="0,0,0,26">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="1"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="1"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="1"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0" Margin="18,14">
+                                <TextBlock Text="快取加速檔案" FontSize="12" Foreground="{StaticResource TextSecondary}"/>
+                                <TextBlock x:Name="DashStatCache" Text="0 檔" FontSize="19" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                                <TextBlock Text="未異動檔跳過重掃" FontSize="11.5" Foreground="{StaticResource TextSubtle}" Margin="0,2,0,0"/>
+                            </StackPanel>
+
+                            <Border Grid.Column="1" Background="{StaticResource BorderHairline}" Margin="0,12"/>
+
+                            <StackPanel Grid.Column="2" Margin="18,14">
+                                <TextBlock Text="隔離保險庫" FontSize="12" Foreground="{StaticResource TextSecondary}"/>
+                                <TextBlock x:Name="DashStatQuarantine" Text="0 項" FontSize="19" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                                <TextBlock Text="AES-256 加密封存" FontSize="11.5" Foreground="{StaticResource TextSubtle}" Margin="0,2,0,0"/>
+                            </StackPanel>
+
+                            <Border Grid.Column="3" Background="{StaticResource BorderHairline}" Margin="0,12"/>
+
+                            <StackPanel Grid.Column="4" Margin="18,14">
+                                <TextBlock Text="行為告警" FontSize="12" Foreground="{StaticResource TextSecondary}"/>
+                                <TextBlock x:Name="DashStatAlerts" Text="0 則" FontSize="19" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                                <TextBlock Text="Sigma 規則即時監測" FontSize="11.5" Foreground="{StaticResource TextSubtle}" Margin="0,2,0,0"/>
+                            </StackPanel>
+
+                            <Border Grid.Column="5" Background="{StaticResource BorderHairline}" Margin="0,12"/>
+
+                            <StackPanel Grid.Column="6" Margin="18,14">
+                                <TextBlock Text="ClamAV 病毒庫" FontSize="12" Foreground="{StaticResource TextSecondary}"/>
+                                <TextBlock x:Name="DashStatClam" Text="檢查中" FontSize="19" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                                <TextBlock x:Name="DashStatClamSub" Text="背景定時自動更新" FontSize="11.5" Foreground="{StaticResource TextSubtle}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- Section: Protection Engines Table-List (Clean horizontal rows, exact Grid columns) -->
+                    <Grid Margin="2,0,2,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="防護引擎狀態" FontSize="14.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="1" Text="依速度由輕到重依序過濾與驗證" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                    </Grid>
+
+                    <Border Style="{StaticResource SurfacePanel}" Padding="0" Margin="0,0,0,26">
+                        <StackPanel>
+                            <!-- Row 1: Trust & Cache -->
+                            <Grid Margin="18,13">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="175"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="數位簽章與快取加速" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Column="1" x:Name="L0Detail" Text="高速持久化雜湊快取與 Windows Authenticode 驗證"
+                                           FontSize="12.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"/>
+                                <Border Grid.Column="2" x:Name="L0BadgeBg" Background="#0F2D25" BorderBrush="#1F6652" BorderThickness="1" CornerRadius="10" Padding="10,3" VerticalAlignment="Center">
+                                    <TextBlock x:Name="L0Badge" Text="運作中" Foreground="#6EE7B7" FontWeight="SemiBold" FontSize="11.5"/>
+                                </Border>
+                            </Grid>
+
+                            <Border Height="1" Background="{StaticResource BorderHairline}"/>
+
+                            <!-- Row 2: Heuristics & YARA-X -->
+                            <Grid Margin="18,13">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="175"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="靜態啟發與 YARA-X" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Column="1" x:Name="L1Detail" Text="PE 結構分析、腳本檢測與 VirusTotal YARA-X 規則引擎"
+                                           FontSize="12.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"/>
+                                <Border Grid.Column="2" x:Name="L1BadgeBg" Background="#2B2110" BorderBrush="#785315" BorderThickness="1" CornerRadius="10" Padding="10,3" VerticalAlignment="Center">
+                                    <TextBlock x:Name="L1Badge" Text="檢查中" Foreground="#FDE047" FontWeight="SemiBold" FontSize="11.5"/>
+                                </Border>
+                            </Grid>
+
+                            <Border Height="1" Background="{StaticResource BorderHairline}"/>
+
+                            <!-- Row 3: ClamAV & Privacy Cloud (with inline Start clamd action!) -->
+                            <Grid Margin="18,13">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="175"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="ClamAV 病毒資料庫" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Column="1" x:Name="L2Detail" Text="Cisco 官方病毒庫與僅傳雜湊雲端情報查詢"
+                                           FontSize="12.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,12,0"/>
+                                <Button Grid.Column="2" x:Name="BtnDashStartClamd" Content="啟動常駐" Style="{StaticResource CompactActionButton}"
+                                        Margin="0,0,10,0" Visibility="Collapsed" Click="BtnStartClamd_Click"/>
+                                <Border Grid.Column="3" x:Name="L2BadgeBg" Background="#2B2110" BorderBrush="#785315" BorderThickness="1" CornerRadius="10" Padding="10,3" VerticalAlignment="Center">
+                                    <TextBlock x:Name="L2Badge" Text="檢查中" Foreground="#FDE047" FontWeight="SemiBold" FontSize="11.5"/>
+                                </Border>
+                            </Grid>
+
+                            <Border Height="1" Background="{StaticResource BorderHairline}"/>
+
+                            <!-- Row 4: Behavior EDR -->
+                            <Grid Margin="18,13">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="175"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="行為監控 (EDR)" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Column="1" x:Name="L3Detail" Text="Sigma 異常行為規則與行程處置保護"
+                                           FontSize="12.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"/>
+                                <Border Grid.Column="2" x:Name="L3BadgeBg" Background="#2B2110" BorderBrush="#785315" BorderThickness="1" CornerRadius="10" Padding="10,3" VerticalAlignment="Center">
+                                    <TextBlock x:Name="L3Badge" Text="檢查中" Foreground="#FDE047" FontWeight="SemiBold" FontSize="11.5"/>
+                                </Border>
+                            </Grid>
+
+                            <Border Height="1" Background="{StaticResource BorderHairline}"/>
+
+                            <!-- Row 5: Real-Time Outbound Network Monitor -->
+                            <Grid Margin="18,13">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="175"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="對外網路連線監控" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Column="1" x:Name="NetDetail" Text="即時比對惡意 C2 IP 名單與可疑外連行程"
+                                           FontSize="12.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"/>
+                                <Border Grid.Column="2" x:Name="NetBadgeBg" Background="#2B2110" BorderBrush="#785315" BorderThickness="1" CornerRadius="10" Padding="10,3" VerticalAlignment="Center">
+                                    <TextBlock x:Name="NetBadge" Text="檢查中" Foreground="#FDE047" FontWeight="SemiBold" FontSize="11.5"/>
+                                </Border>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Section: Recent Activity (Directly on workspace — NO nested box!) -->
+                    <Grid Margin="2,0,2,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="近期活動紀錄" FontSize="14.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <TextBlock Grid.Column="1" Text="最新事件顯示於上方" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                    </Grid>
+
+                    <ListBox x:Name="DashboardActivityList" Height="175" FontFamily="Consolas, Microsoft JhengHei UI" FontSize="12"/>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- ========== 2. SCANNER VIEW ========== -->
+            <Grid x:Name="ViewScanner" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="240"/>
+                </Grid.RowDefinitions>
+
+                <!-- Page Header & Controls -->
+                <Grid Grid.Row="0" Margin="0,0,0,16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                        <TextBlock Text="檔案掃描" FontSize="20" FontWeight="Bold"/>
+                        <TextBlock Text="針對每個掃描項目列出風險分數與命中規則明細，不再黑箱判定。" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0"/>
+                    </StackPanel>
+                    <WrapPanel Grid.Column="1" VerticalAlignment="Center" Margin="16,0,0,0">
+                        <Button x:Name="BtnQuickScan" Content="快速掃描" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="BtnQuickScan_Click"/>
+                        <Button x:Name="BtnFolderScan" Content="選擇資料夾" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnFolderScan_Click"/>
+                        <Button x:Name="BtnSingleFileScan" Content="單檔深度掃描" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnSingleFileScan_Click"/>
+                        <Button x:Name="BtnCancelScan" Content="停止掃描" Style="{StaticResource DangerButton}" IsEnabled="False" Click="BtnCancelScan_Click"/>
+                    </WrapPanel>
+                </Grid>
+
+                <!-- Progress Bar Strip -->
+                <Border Grid.Row="1" Style="{StaticResource SurfacePanel}" Padding="16,12" Margin="0,0,0,12">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" x:Name="ScanStatusText" Text="就緒 — 請選擇掃描範圍開始檢測" FontSize="13" FontWeight="Medium" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,12,0"/>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="ScanStatsText" Text="已掃描 0  |  快取 0  |  可疑 0" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,16,0"/>
+                                <CheckBox x:Name="ChkOnlyThreats" Content="僅顯示可疑項目" Checked="ChkOnlyThreats_Changed" Unchecked="ChkOnlyThreats_Changed"/>
+                            </StackPanel>
+                        </Grid>
+                        <ProgressBar x:Name="ScanProgressBar" Minimum="0" Maximum="100" Value="0"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Results DataGrid -->
+                <DataGrid Grid.Row="2" x:Name="ScanResultsGrid" AutoGenerateColumns="False" SelectionChanged="ScanResultsGrid_SelectionChanged">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="風險分數" Width="82">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Border Background="{Binding ThreatLevel, Converter={StaticResource ThreatBgConverter}}"
+                                            BorderBrush="{Binding ThreatLevel, Converter={StaticResource ThreatBorderConverter}}"
+                                            BorderThickness="1" CornerRadius="6" Padding="8,2" HorizontalAlignment="Left">
+                                        <TextBlock Text="{Binding RiskScore}" FontWeight="SemiBold" FontSize="12"
+                                                   Foreground="{Binding ThreatLevel, Converter={StaticResource ThreatFgConverter}}"/>
+                                    </Border>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="判定結果" Width="96">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Border Background="{Binding ThreatLevel, Converter={StaticResource ThreatBgConverter}}"
+                                            BorderBrush="{Binding ThreatLevel, Converter={StaticResource ThreatBorderConverter}}"
+                                            BorderThickness="1" CornerRadius="10" Padding="9,2" HorizontalAlignment="Left">
+                                        <TextBlock Text="{Binding ThreatLevelDisplay}" FontWeight="SemiBold" FontSize="11.5"
+                                                   Foreground="{Binding ThreatLevel, Converter={StaticResource ThreatFgConverter}}"/>
+                                    </Border>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="檔案名稱" Binding="{Binding FileName}" Width="215" FontWeight="Medium"/>
+                        <DataGridTextColumn Header="數位簽章" Binding="{Binding SignerName}" Width="145"/>
+                        <DataGridTextColumn Header="耗時 (ms)" Binding="{Binding ScanDurationMs}" Width="78"/>
+                        <DataGridTextColumn Header="偵測摘要" Binding="{Binding Summary}" Width="*"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+
+                <!-- Explainable Threat Evidence Inspector -->
+                <Border Grid.Row="3" Style="{StaticResource SurfacePanel}" Padding="16" Margin="0,12,0,0">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="170"/>
+                        </Grid.ColumnDefinitions>
+
+                        <DockPanel Grid.Column="0" Margin="0,0,16,0">
+                            <TextBlock DockPanel.Dock="Top" x:Name="EvidenceTitle" Text="威脅證據明細 — 點選上方檔案檢視評分依據" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource AccentText}" Margin="0,0,0,4"/>
+                            <TextBlock DockPanel.Dock="Top" x:Name="EvidenceMeta" Text="包含 SHA-256 雜湊、PE 熵值、數位簽章狀態與各引擎加分來源。"
+                                       FontSize="12" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis" Margin="0,0,0,10"/>
+                            <DataGrid x:Name="EvidenceGrid" AutoGenerateColumns="False" RowHeight="32">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="層級" Binding="{Binding Layer}" Width="82"/>
+                                    <DataGridTextColumn Header="引擎" Binding="{Binding Engine}" Width="118"/>
+                                    <DataGridTextColumn Header="加分" Binding="{Binding ScoreDelta, StringFormat=+{0}}" Width="64" FontWeight="SemiBold"/>
+                                    <DataGridTextColumn Header="命中規則" Binding="{Binding RuleName}" Width="180"/>
+                                    <DataGridTextColumn Header="判定依據" Binding="{Binding Description}" Width="*"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                            <Button x:Name="BtnQuarantineSelected" Content="加密移至隔離區" Style="{StaticResource DangerButton}" Margin="0,0,0,8" IsEnabled="False" Click="BtnQuarantineSelected_Click"/>
+                            <Button x:Name="BtnExcludeSelected" Content="加入排除白名單" Style="{StaticResource SecondaryButton}" Margin="0,0,0,8" IsEnabled="False" Click="BtnExcludeSelected_Click"/>
+                            <Button x:Name="BtnOpenFileLocation" Content="開啟檔案位置" Style="{StaticResource SecondaryButton}" IsEnabled="False" Click="BtnOpenFileLocation_Click"/>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- ========== 3. REALTIME PROTECTION VIEW ========== -->
+            <Grid x:Name="ViewRealtime" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="175"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="即時資料夾防護" FontSize="20" FontWeight="Bold"/>
+                        <TextBlock x:Name="RealtimeStatusDesc" Text="自動檢查新下載與新建檔案，略過瀏覽器尚未完成之暫存檔。" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0"/>
+                    </StackPanel>
+                    <Button Grid.Column="1" x:Name="BtnToggleRealtime" Content="停用即時防護" Style="{StaticResource PrimaryButton}" VerticalAlignment="Center" Click="BtnToggleRealtime_Click"/>
+                </Grid>
+
+                <Border Grid.Row="1" Style="{StaticResource SurfacePanel}" Padding="16,12" Margin="0,0,0,16">
+                    <WrapPanel VerticalAlignment="Center">
+                        <CheckBox x:Name="ChkAutoQuarantine" Content="高風險自動加密隔離（當風險分數 ≥" Margin="0,0,8,0" Checked="ChkAutoQuarantine_Changed" Unchecked="ChkAutoQuarantine_Changed"/>
+                        <TextBox x:Name="TxtAutoQuarantineThreshold" Width="52" Text="75" TextAlignment="Center" Padding="4,3" Margin="0,0,8,0"/>
+                        <TextBlock Text="分）" VerticalAlignment="Center" Margin="0,0,14,0" Foreground="{StaticResource TextPrimary}"/>
+                        <Button Content="套用門檻" Style="{StaticResource CompactActionButton}" Click="BtnSaveThreshold_Click"/>
+                    </WrapPanel>
+                </Border>
+
+                <Grid Grid.Row="2" Margin="0,0,0,18">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" Margin="2,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="受監控資料夾" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button Content="新增資料夾" Style="{StaticResource CompactActionButton}" Margin="0,0,8,0" Click="BtnAddMonitoredFolder_Click"/>
+                            <Button Content="移除選取" Style="{StaticResource CompactActionButton}" Click="BtnRemoveMonitoredFolder_Click"/>
+                        </StackPanel>
+                    </Grid>
+                    <ListBox Grid.Row="1" x:Name="MonitoredFoldersList"/>
+                </Grid>
+
+                <Grid Grid.Row="3">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="即時攔截掃描紀錄" FontSize="14" FontWeight="SemiBold" Margin="2,0,0,8"/>
+                    <DataGrid Grid.Row="1" x:Name="RealtimeEventsGrid" AutoGenerateColumns="False">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="時間" Binding="{Binding ScannedAtUtc, Converter={StaticResource LocalTimeConverter}, ConverterParameter=HH:mm:ss}" Width="86"/>
+                            <DataGridTemplateColumn Header="判定結果" Width="92">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{Binding ThreatLevel, Converter={StaticResource ThreatBgConverter}}"
+                                                BorderBrush="{Binding ThreatLevel, Converter={StaticResource ThreatBorderConverter}}"
+                                                BorderThickness="1" CornerRadius="10" Padding="8,2" HorizontalAlignment="Left">
+                                            <TextBlock Text="{Binding ThreatLevelDisplay}" FontWeight="SemiBold" FontSize="11.5"
+                                                       Foreground="{Binding ThreatLevel, Converter={StaticResource ThreatFgConverter}}"/>
+                                        </Border>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTextColumn Header="分數" Binding="{Binding RiskScore}" Width="58" FontWeight="SemiBold"/>
+                            <DataGridTextColumn Header="檔案名稱" Binding="{Binding FileName}" Width="210"/>
+                            <DataGridTextColumn Header="隔離狀態" Binding="{Binding Quarantined, Converter={StaticResource QuarantineLabelConverter}}" Width="76"/>
+                            <DataGridTextColumn Header="摘要" Binding="{Binding Summary}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
+            </Grid>
+
+            <!-- ========== 4. BEHAVIOR EDR VIEW ========== -->
+            <Grid x:Name="ViewBehavior" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="行為監控 (EDR)" FontSize="20" FontWeight="Bold"/>
+                        <TextBlock x:Name="BehaviorModeText" Text="監控模式檢查中..." FontSize="12.5" Foreground="{StaticResource AccentText}" Margin="0,3,0,0"/>
+                        <TextBlock Text="以 MITRE ATT&amp;CK Sigma 規則偵測異常行程與勒索行為；安裝微軟官方 Sysmon 後自動升級核心事件串流。"
+                                   FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+                        <Button x:Name="BtnToggleBehavior" Content="停用行為監控" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="BtnToggleBehavior_Click"/>
+                        <Button Content="模擬規則測試" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnSimulateBehaviorAlert_Click"/>
+                        <Button Content="複製 Sysmon 安裝指令" Style="{StaticResource SecondaryButton}" Click="BtnCopySysmonInstall_Click"/>
+                    </StackPanel>
+                </Grid>
+
+                <DataGrid Grid.Row="1" x:Name="BehaviorAlertsGrid" AutoGenerateColumns="False" SelectionChanged="BehaviorAlertsGrid_SelectionChanged">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="時間" Binding="{Binding TimestampUtc, Converter={StaticResource LocalTimeConverter}, ConverterParameter=HH:mm:ss}" Width="82"/>
+                        <DataGridTemplateColumn Header="嚴重度" Width="82">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Border Background="{Binding Severity, Converter={StaticResource ThreatBgConverter}}"
+                                            BorderBrush="{Binding Severity, Converter={StaticResource ThreatBorderConverter}}"
+                                            BorderThickness="1" CornerRadius="10" Padding="8,2" HorizontalAlignment="Left">
+                                        <TextBlock Text="{Binding SeverityDisplay}" FontWeight="SemiBold" FontSize="11.5"
+                                                   Foreground="{Binding Severity, Converter={StaticResource ThreatFgConverter}}"/>
+                                    </Border>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="MITRE 技術" Binding="{Binding MitreTechnique}" Width="118" FontFamily="Consolas"/>
+                        <DataGridTextColumn Header="命中行為規則" Binding="{Binding RuleName}" Width="245" FontWeight="Medium"/>
+                        <DataGridTextColumn Header="PID" Binding="{Binding ProcessId}" Width="68"/>
+                        <DataGridTextColumn Header="行程名稱" Binding="{Binding ProcessName}" Width="125"/>
+                        <DataGridTextColumn Header="命令列 / 目標" Binding="{Binding CommandLine}" Width="*"/>
+                        <DataGridTextColumn Header="狀態" Binding="{Binding Status}" Width="92"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+
+                <Border Grid.Row="2" Style="{StaticResource SurfacePanel}" Padding="16,12" Margin="0,12,0,0">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" x:Name="BehaviorSelectedInfo" Text="點選上方行為告警以執行處置（系統關鍵核心行程受防誤殺保護）。"
+                                   VerticalAlignment="Center" FontSize="12.5" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis" Margin="0,0,14,0"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button x:Name="BtnSuspendProcess" Content="凍結行程" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" IsEnabled="False" Click="BtnSuspendProcess_Click"/>
+                            <Button x:Name="BtnResumeProcess" Content="恢復行程" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" IsEnabled="False" Click="BtnResumeProcess_Click"/>
+                            <Button x:Name="BtnKillProcess" Content="終止行程樹" Style="{StaticResource DangerButton}" IsEnabled="False" Click="BtnKillProcess_Click"/>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- ========== 4b. NETWORK OUTBOUND MONITOR VIEW ========== -->
+            <Grid x:Name="ViewNetwork" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="195"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="網路連線監控與出站防火牆" FontSize="20" FontWeight="Bold"/>
+                        <TextBlock x:Name="NetworkStatusText" Text="即時追蹤對外 TCP 連線、比對惡意 C2 名單，並支援一鍵禁止指定程式聯網。"
+                                   FontSize="12.5" Foreground="{StaticResource AccentText}" Margin="0,3,0,0"/>
+                        <TextBlock Text="使用 Windows 原生防火牆建立精準出站規則（不影響其他軟體正常上網），所有規則可於下方隨時解除。"
+                                   FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,4,0,0"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+                        <Button x:Name="BtnToggleNetwork" Content="停用監控" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="BtnToggleNetwork_Click"/>
+                        <Button x:Name="BtnUpdateNetFeed" Content="更新惡意 IP 名單" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Click="BtnUpdateNetFeed_Click"/>
+                        <Button Content="模擬 C2 測試" Style="{StaticResource SecondaryButton}" Click="BtnSimulateC2_Click"/>
+                    </StackPanel>
+                </Grid>
+
+                <DataGrid Grid.Row="1" x:Name="NetworkConnectionsGrid" AutoGenerateColumns="False" SelectionChanged="NetworkConnectionsGrid_SelectionChanged">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="風險等級" Width="92">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Border Background="{Binding ThreatLevel, Converter={StaticResource ThreatBgConverter}}"
+                                            BorderBrush="{Binding ThreatLevel, Converter={StaticResource ThreatBorderConverter}}"
+                                            BorderThickness="1" CornerRadius="10" Padding="8,2" HorizontalAlignment="Left">
+                                        <TextBlock Text="{Binding ThreatLevelDisplay}" FontWeight="SemiBold" FontSize="11.5"
+                                                   Foreground="{Binding ThreatLevel, Converter={StaticResource ThreatFgConverter}}"/>
+                                    </Border>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="行程名稱" Binding="{Binding ProcessName}" Width="135" FontWeight="Medium"/>
+                        <DataGridTextColumn Header="PID" Binding="{Binding ProcessId}" Width="64"/>
+                        <DataGridTextColumn Header="遠端目標 IP" Binding="{Binding RemoteAddress}" Width="132" FontFamily="Consolas"/>
+                        <DataGridTextColumn Header="埠號" Binding="{Binding RemotePort}" Width="66" FontFamily="Consolas"/>
+                        <DataGridTextColumn Header="狀態" Binding="{Binding State}" Width="98" FontFamily="Consolas"/>
+                        <DataGridTextColumn Header="威脅分析說明" Binding="{Binding RiskReason}" Width="*"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+
+                <Border Grid.Row="2" Style="{StaticResource SurfacePanel}" Padding="14,10" Margin="0,10,0,14">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" x:Name="NetworkSelectedInfo" Text="點選上方對外連線以檢視執行檔路徑，並可禁止該程式聯網、封鎖 IP 或處置行程。"
+                                   VerticalAlignment="Center" FontSize="12.5" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis" Margin="0,0,12,0"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button x:Name="BtnBlockSelectedApp" Content="禁止此程式聯網" Style="{StaticResource DangerButton}" Margin="0,0,8,0" IsEnabled="False" Click="BtnBlockSelectedApp_Click"/>
+                            <Button x:Name="BtnBlockRemoteIp" Content="封鎖遠端 IP" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" IsEnabled="False" Click="BtnBlockRemoteIp_Click"/>
+                            <Button x:Name="BtnNetSuspendProcess" Content="凍結行程" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" IsEnabled="False" Click="BtnNetSuspendProcess_Click"/>
+                            <Button x:Name="BtnNetKillProcess" Content="終止行程" Style="{StaticResource SecondaryButton}" IsEnabled="False" Click="BtnNetKillProcess_Click"/>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <!-- Managed Outbound Firewall Rules Panel (Simplewall-Lite) -->
+                <Grid Grid.Row="3">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="2,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" x:Name="FirewallRulesHeader" Text="已建立的防火牆封鎖規則（0 條）" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button Content="選擇程式預先禁止聯網" Style="{StaticResource CompactActionButton}" Margin="0,0,8,0" Click="BtnBrowseBlockApp_Click"/>
+                            <Button x:Name="BtnUnblockRule" Content="一鍵解除封鎖" Style="{StaticResource CompactActionButton}" IsEnabled="False" Click="BtnUnblockRule_Click"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <DataGrid Grid.Row="1" x:Name="FirewallRulesGrid" AutoGenerateColumns="False" RowHeight="34" SelectionChanged="FirewallRulesGrid_SelectionChanged">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="建立時間" Binding="{Binding CreatedAtUtc, Converter={StaticResource LocalTimeConverter}, ConverterParameter='yyyy-MM-dd HH:mm'}" Width="134"/>
+                            <DataGridTextColumn Header="規則類型" Binding="{Binding RuleType}" Width="110" FontWeight="SemiBold"/>
+                            <DataGridTextColumn Header="對象名稱" Binding="{Binding DisplayName}" Width="170"/>
+                            <DataGridTextColumn Header="封鎖目標（程式完整路徑或 IP）" Binding="{Binding Target}" Width="*"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
+            </Grid>
+
+            <!-- ========== 5. QUARANTINE VAULT VIEW ========== -->
+            <Grid x:Name="ViewQuarantine" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="隔離保險庫" FontSize="20" FontWeight="Bold"/>
+                        <TextBlock x:Name="QuarantineDirText" Text="已隔離檔案皆以 AES-256 加密封存並移除可執行副檔名。" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0"/>
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="重新整理" Style="{StaticResource SecondaryButton}" VerticalAlignment="Center" Click="BtnRefreshQuarantine_Click"/>
+                </Grid>
+
+                <DataGrid Grid.Row="1" x:Name="QuarantineGrid" AutoGenerateColumns="False" SelectionChanged="QuarantineGrid_SelectionChanged">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="隔離時間" Binding="{Binding QuarantinedAtUtc, Converter={StaticResource LocalTimeConverter}, ConverterParameter='yyyy-MM-dd HH:mm'}" Width="136"/>
+                        <DataGridTemplateColumn Header="風險" Width="70">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Border Background="{Binding ThreatLevel, Converter={StaticResource ThreatBgConverter}}"
+                                            BorderBrush="{Binding ThreatLevel, Converter={StaticResource ThreatBorderConverter}}"
+                                            BorderThickness="1" CornerRadius="6" Padding="7,2" HorizontalAlignment="Left">
+                                        <TextBlock Text="{Binding RiskScore}" FontWeight="SemiBold" FontSize="12"
+                                                   Foreground="{Binding ThreatLevel, Converter={StaticResource ThreatFgConverter}}"/>
+                                    </Border>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="原始檔名" Binding="{Binding OriginalFileName}" Width="195" FontWeight="Medium"/>
+                        <DataGridTextColumn Header="原始路徑" Binding="{Binding OriginalPath}" Width="265"/>
+                        <DataGridTextColumn Header="偵測依據" Binding="{Binding DetectionSummary}" Width="*"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+
+                <Border Grid.Row="2" Style="{StaticResource SurfacePanel}" Padding="16,12" Margin="0,12,0,0">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button x:Name="BtnRestoreQuarantine" Content="驗證雜湊並還原" Style="{StaticResource PrimaryButton}" Margin="0,0,10,0" IsEnabled="False" Click="BtnRestoreQuarantine_Click"/>
+                        <Button x:Name="BtnDeleteQuarantine" Content="永久刪除" Style="{StaticResource DangerButton}" IsEnabled="False" Click="BtnDeleteQuarantine_Click"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- ========== 6. ENGINES & SETTINGS VIEW ========== -->
+            <ScrollViewer x:Name="ViewSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <StackPanel Margin="0,0,0,20">
+                        <TextBlock Text="引擎與設定" FontSize="20" FontWeight="Bold"/>
+                        <TextBlock Text="管理軟體線上更新、ClamAV 病毒資料庫、背景自動更新排程、掃描節能策略與隱私選項。" FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0"/>
+                    </StackPanel>
+
+                    <!-- Section 0: Online Self-Updater (GitHub Releases) -->
+                    <TextBlock Text="主程式線上更新 (GitHub Releases)" FontSize="14.5" FontWeight="SemiBold" Margin="2,0,0,8"/>
+                    <Border Style="{StaticResource SurfacePanel}" Margin="0,0,0,22">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock x:Name="AppVersionText" Text="目前版本：v1.0.0" FontSize="13.5" FontWeight="SemiBold"/>
+                                    <TextBlock x:Name="AppUpdateStatusText" Text="尚未檢查更新 — 支援透過 GitHub Releases 線上檢查與 SHA-256 校驗自動更新。"
+                                               FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
+                                    <Button x:Name="BtnCheckAppUpdate" Content="檢查主程式更新" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="BtnCheckAppUpdate_Click"/>
+                                    <Button x:Name="BtnApplyAppUpdate" Content="立即下載並更新" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" IsEnabled="False" Click="BtnApplyAppUpdate_Click"/>
+                                    <Button Content="開啟 GitHub" Style="{StaticResource SecondaryButton}" Click="BtnOpenGitHubRepo_Click"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <ProgressBar x:Name="AppUpdateProgressBar" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed" Margin="0,0,0,10"/>
+
+                            <Grid Margin="0,4,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="178"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="GitHub 更新儲存庫" VerticalAlignment="Center" FontSize="13" Foreground="{StaticResource TextSecondary}"/>
+                                <TextBox Grid.Column="1" x:Name="TxtGitHubRepo" Text="c07411994-star/SentinelGuard"/>
+                            </Grid>
+
+                            <CheckBox x:Name="OptAutoCheckAppUpdate" Content="啟動時自動於背景檢查 GitHub 是否有新版本主程式（僅提醒，確認後才更新）"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Section 1: ClamAV Control -->
+                    <TextBlock Text="ClamAV 病毒引擎" FontSize="14.5" FontWeight="SemiBold" Margin="2,0,0,8"/>
+                    <Border Style="{StaticResource SurfacePanel}" Margin="0,0,0,22">
+                        <StackPanel>
+                            <TextBlock x:Name="ClamStatusInfo" Text="正在檢查 ClamAV 狀態..." FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,12"/>
+                            <WrapPanel Margin="0,0,0,12">
+                                <Button x:Name="BtnUpdateClamDb" Content="立即更新病毒庫" Style="{StaticResource PrimaryButton}" Margin="0,0,8,6" Click="BtnUpdateClamDb_Click"/>
+                                <Button x:Name="BtnStartClamd" Content="啟動常駐引擎 (clamd)" Style="{StaticResource SecondaryButton}" Margin="0,0,8,6" Click="BtnStartClamd_Click"/>
+                                <Button x:Name="BtnStopClamd" Content="停止常駐引擎" Style="{StaticResource SecondaryButton}" Margin="0,0,8,6" Click="BtnStopClamd_Click"/>
+                                <Button Content="開啟 YARA 規則資料夾" Style="{StaticResource SecondaryButton}" Margin="0,0,8,6" Click="BtnOpenYaraFolder_Click"/>
+                            </WrapPanel>
+                            <TextBox x:Name="EngineConsoleOutput" Height="110" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                     FontFamily="Consolas" FontSize="11.5" Background="#0A0D12" Foreground="#9CA3B5"
+                                     Text="主控台就緒 — 背景更新或啟動 clamd 時會在此顯示即時輸出。"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Section 2: Tray & Auto-Update -->
+                    <TextBlock Text="背景常駐與自動更新" FontSize="14.5" FontWeight="SemiBold" Margin="2,0,0,8"/>
+                    <Border Style="{StaticResource SurfacePanel}" Margin="0,0,0,22">
+                        <StackPanel>
+                            <CheckBox x:Name="OptMinimizeToTray" Content="點擊關閉 (✕) 時縮小至右下角系統匣常駐，持續背景防護" Margin="0,0,0,10"/>
+                            <WrapPanel Margin="0,0,0,10" VerticalAlignment="Center">
+                                <CheckBox x:Name="OptAutoUpdateClam" Content="背景定時自動更新 ClamAV 病毒庫，間隔" Margin="0,0,8,0"/>
+                                <TextBox x:Name="TxtUpdateIntervalHours" Width="50" Text="12" TextAlignment="Center" Padding="4,3" Margin="0,0,8,0"/>
+                                <TextBlock Text="小時" VerticalAlignment="Center" FontSize="13"/>
+                            </WrapPanel>
+                            <CheckBox x:Name="OptAutoStartClamd" Content="病毒庫更新後自動熱重載或啟動 clamd 常駐引擎" Margin="0,0,0,10"/>
+                            <CheckBox x:Name="OptStartWithWindows" Content="Windows 開機自動啟動並直接縮小至系統匣"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Section 3: Scan Pipeline & Privacy -->
+                    <TextBlock Text="掃描效能與隱私保護" FontSize="14.5" FontWeight="SemiBold" Margin="2,0,0,8"/>
+                    <Border Style="{StaticResource SurfacePanel}" Margin="0,0,0,22">
+                        <StackPanel>
+                            <CheckBox x:Name="OptHashCache" Content="啟用高速雜湊快取（未異動的安全檔案直接跳過）" Margin="0,0,0,9"/>
+                            <CheckBox x:Name="OptLowCpuMode" Content="啟用低干擾節能模式（限制 2 執行緒、低優先權與 YARA-X 25% CPU 上限）" Margin="0,0,0,9"/>
+                            <CheckBox x:Name="OptSkipMediaQuickScan" Content="快速掃描略過影片、圖片與音訊等純媒體檔" Margin="0,0,0,9"/>
+                            <CheckBox x:Name="OptTrustSigned" Content="信任通過 Windows Authenticode 數位簽章的執行檔" Margin="0,0,0,9"/>
+                            <CheckBox x:Name="OptPeHeuristics" Content="啟用原生 PE 結構熵值、高風險 API 鏈與腳本啟發分析" Margin="0,0,0,9"/>
+                            <CheckBox x:Name="OptYaraX" Content="啟用 VirusTotal YARA-X 預編譯規則掃描" Margin="0,0,0,9"/>
+                            <CheckBox x:Name="OptClamAv" Content="啟用 ClamAV 官方病毒庫掃描" Margin="0,0,0,9"/>
+                            <CheckBox x:Name="OptClamFallback" Content="clamd 未啟動時改用 clamscan 單檔離線掃描（較慢）" Margin="0,0,0,9"/>
+                            <CheckBox x:Name="OptCloudHash" Content="啟用僅傳雜湊雲端查詢（只傳送 SHA-256 給 MalwareBazaar / VT，不上傳原檔）" Margin="0,0,0,14"/>
+
+                            <Grid Margin="0,0,0,14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="178"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="VirusTotal API Key（選填）" VerticalAlignment="Center" FontSize="13" Foreground="{StaticResource TextSecondary}"/>
+                                <TextBox Grid.Column="1" x:Name="TxtVtApiKey"/>
+                            </Grid>
+
+                            <WrapPanel>
+                                <Button Content="儲存設定" Style="{StaticResource PrimaryButton}" Margin="0,0,10,0" Click="BtnSaveSettings_Click"/>
+                                <Button Content="清除掃描快取" Style="{StaticResource SecondaryButton}" Margin="0,0,10,0" Click="BtnClearCache_Click"/>
+                                <Button Content="重新載入引擎與規則" Style="{StaticResource SecondaryButton}" Click="BtnReloadEngines_Click"/>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Section 4: Exclusions -->
+                    <Grid Margin="2,0,2,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="排除白名單路徑" FontSize="14.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button Content="新增資料夾" Style="{StaticResource CompactActionButton}" Margin="0,0,8,0" Click="BtnAddExclusion_Click"/>
+                            <Button Content="移除選取" Style="{StaticResource CompactActionButton}" Click="BtnRemoveExclusion_Click"/>
+                        </StackPanel>
+                    </Grid>
+                    <ListBox x:Name="ExclusionsList" Height="110"/>
+                </StackPanel>
+            </ScrollViewer>
+
+        </Grid>
+    </Grid>
+</Window>

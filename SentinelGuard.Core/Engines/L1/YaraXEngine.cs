@@ -1,0 +1,418 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using SentinelGuard.Core.Models;
+
+namespace SentinelGuard.Core.Engines.L1;
+
+/// <summary>
+/// L1 VirusTotal YARA-X (yr.exe) engine integration (Optimized for Low-CPU & High Throughput):
+/// - Pre-compiles *.yar/*.yara rules into a single binary .yarc cache (zero redundant recompilation)
+/// - Batch folder scans run in ONE yr.exe invocation using --scan-list + --compiled-rules
+/// - Native CPU throttling (--cpu-limit 25 --threads 2) + BelowNormal process priority
+/// </summary>
+public sealed class YaraXEngine
+{
+    private readonly string _compiledRulePath;
+    private readonly object _compileLock = new();
+
+    public string RulesDirectory { get; }
+    public string? ExecutablePath { get; private set; }
+    public string Version { get; private set; } = string.Empty;
+    public bool IsAvailable => !string.IsNullOrEmpty(ExecutablePath) && File.Exists(ExecutablePath);
+
+    public YaraXEngine(string rulesDirectory, string appDataDirectory, string? customExecutablePath = null)
+    {
+        RulesDirectory = rulesDirectory;
+        Directory.CreateDirectory(rulesDirectory);
+        Directory.CreateDirectory(appDataDirectory);
+        _compiledRulePath = Path.Combine(appDataDirectory, "compiled_rules.yarc");
+        RefreshDiscovery(customExecutablePath);
+    }
+
+    public void RefreshDiscovery(string? customExecutablePath = null)
+    {
+        ExecutablePath = LocateExecutable(customExecutablePath);
+        Version = string.Empty;
+
+        if (!IsAvailable) return;
+
+        try
+        {
+            using var proc = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = ExecutablePath!,
+                    Arguments = "--version",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            proc.Start();
+            var output = proc.StandardOutput.ReadToEnd().Trim();
+            proc.WaitForExit(3000);
+            Version = string.IsNullOrWhiteSpace(output) ? "YARA-X" : output;
+
+            // Pre-compile rules right away if needed
+            EnsureCompiledRules();
+        }
+        catch
+        {
+            Version = "YARA-X";
+        }
+    }
+
+    public string[] GetRuleFiles()
+    {
+        if (!Directory.Exists(RulesDirectory)) return [];
+        return Directory.GetFiles(RulesDirectory, "*.yar", SearchOption.AllDirectories)
+            .Concat(Directory.GetFiles(RulesDirectory, "*.yara", SearchOption.AllDirectories))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    /// <summary>
+    /// Compiles all .yar/.yara files into a cached binary .yarc file when missing or stale.
+    /// </summary>
+    public string? EnsureCompiledRules(bool forceRecompile = false)
+    {
+        if (!IsAvailable) return null;
+        var ruleFiles = GetRuleFiles();
+        if (ruleFiles.Length == 0) return null;
+
+        lock (_compileLock)
+        {
+            if (!forceRecompile && File.Exists(_compiledRulePath))
+            {
+                var compiledTime = File.GetLastWriteTimeUtc(_compiledRulePath);
+                bool anyNewer = ruleFiles.Any(f => File.GetLastWriteTimeUtc(f) > compiledTime);
+                if (!anyNewer)
+                {
+                    return _compiledRulePath;
+                }
+            }
+
+            try
+            {
+                using var proc = new Process
+                {
+                    StartInfo = new ProcessStartInfo
+                    {
+                        FileName = ExecutablePath!,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    }
+                };
+
+                proc.StartInfo.ArgumentList.Add("compile");
+                proc.StartInfo.ArgumentList.Add("--disable-warnings");
+                proc.StartInfo.ArgumentList.Add("--ignore-invalid-rules");
+                proc.StartInfo.ArgumentList.Add("--output");
+                proc.StartInfo.ArgumentList.Add(_compiledRulePath);
+
+                foreach (var rf in ruleFiles)
+                {
+                    proc.StartInfo.ArgumentList.Add(rf);
+                }
+
+                proc.Start();
+                proc.WaitForExit(15_000);
+
+                if (proc.ExitCode == 0 && File.Exists(_compiledRulePath))
+                {
+                    return _compiledRulePath;
+                }
+            }
+            catch { }
+
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Scans a single file using pre-compiled rules (fast, low CPU).
+    /// </summary>
+    public async Task<List<EvidenceItem>> ScanFileAsync(
+        string filePath,
+        bool lowCpuMode = true,
+        CancellationToken cancellationToken = default)
+    {
+        var batch = await ScanBatchAsync([filePath], lowCpuMode, cancellationToken);
+        return batch.TryGetValue(filePath, out var hits) ? hits : [];
+    }
+
+    /// <summary>
+    /// Scans hundreds or thousands of files in ONE single YARA-X process using --scan-list
+    /// and --compiled-rules, eliminating per-file process startup and rule recompilation overhead.
+    /// </summary>
+    public async Task<Dictionary<string, List<EvidenceItem>>> ScanBatchAsync(
+        IReadOnlyList<string> filePaths,
+        bool lowCpuMode = true,
+        CancellationToken cancellationToken = default)
+    {
+        var resultsByPath = new Dictionary<string, List<EvidenceItem>>(StringComparer.OrdinalIgnoreCase);
+        if (!IsAvailable || filePaths.Count == 0) return resultsByPath;
+
+        var compiledPath = EnsureCompiledRules();
+        var ruleFiles = compiledPath is null ? GetRuleFiles() : [];
+        if (compiledPath is null && ruleFiles.Length == 0) return resultsByPath;
+
+        string? tempListFile = null;
+        try
+        {
+            using var proc = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = ExecutablePath!,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                }
+            };
+
+            proc.StartInfo.ArgumentList.Add("scan");
+            proc.StartInfo.ArgumentList.Add("--output-format");
+            proc.StartInfo.ArgumentList.Add("ndjson");
+            proc.StartInfo.ArgumentList.Add("--print-meta");
+            proc.StartInfo.ArgumentList.Add("--disable-warnings");
+            proc.StartInfo.ArgumentList.Add("--skip-larger");
+            proc.StartInfo.ArgumentList.Add("31457280");
+            proc.StartInfo.ArgumentList.Add("--threads");
+            proc.StartInfo.ArgumentList.Add(lowCpuMode ? "2" : Math.Clamp(Environment.ProcessorCount / 2, 2, 4).ToString());
+
+            if (lowCpuMode)
+            {
+                proc.StartInfo.ArgumentList.Add("--cpu-limit");
+                proc.StartInfo.ArgumentList.Add("25");
+            }
+
+            if (compiledPath is not null)
+            {
+                proc.StartInfo.ArgumentList.Add("--compiled-rules");
+            }
+
+            if (filePaths.Count == 1)
+            {
+                proc.StartInfo.ArgumentList.Add("--timeout");
+                proc.StartInfo.ArgumentList.Add("10");
+            }
+            else
+            {
+                tempListFile = Path.Combine(Path.GetTempPath(), $"sg_yara_list_{Guid.NewGuid():N}.txt");
+                await File.WriteAllLinesAsync(tempListFile, filePaths, new UTF8Encoding(false), cancellationToken);
+                proc.StartInfo.ArgumentList.Add("--scan-list");
+            }
+
+            // Positional arguments MUST follow all options: <RULES_PATH>... <TARGET_PATH>
+            if (compiledPath is not null)
+            {
+                proc.StartInfo.ArgumentList.Add(compiledPath);
+            }
+            else
+            {
+                foreach (var ruleFile in ruleFiles)
+                {
+                    proc.StartInfo.ArgumentList.Add(ruleFile);
+                }
+            }
+
+            proc.StartInfo.ArgumentList.Add(tempListFile ?? filePaths[0]);
+
+            proc.Start();
+            try
+            {
+                proc.PriorityClass = lowCpuMode ? ProcessPriorityClass.BelowNormal : ProcessPriorityClass.Normal;
+            }
+            catch { }
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+            await proc.WaitForExitAsync(cancellationToken);
+            string stdout = await stdoutTask;
+            _ = await stderrTask;
+
+            if (!string.IsNullOrWhiteSpace(stdout))
+            {
+                ParseBatchNdjsonOutput(stdout, filePaths.Count == 1 ? filePaths[0] : null, resultsByPath);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Keep resilient
+        }
+        finally
+        {
+            if (tempListFile is not null)
+            {
+                try { File.Delete(tempListFile); } catch { }
+            }
+        }
+
+        return resultsByPath;
+    }
+
+    private static void ParseBatchNdjsonOutput(
+        string stdout,
+        string? singleTargetFallback,
+        Dictionary<string, List<EvidenceItem>> resultsByPath)
+    {
+        using var reader = new StringReader(stdout);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            line = line.Trim();
+            if (string.IsNullOrEmpty(line)) continue;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+
+                string targetPath = root.TryGetProperty("path", out var pathProp) && pathProp.ValueKind == JsonValueKind.String
+                    ? pathProp.GetString() ?? singleTargetFallback ?? string.Empty
+                    : singleTargetFallback ?? string.Empty;
+
+                if (string.IsNullOrEmpty(targetPath)) continue;
+
+                if (!resultsByPath.TryGetValue(targetPath, out var list))
+                {
+                    list = [];
+                    resultsByPath[targetPath] = list;
+                }
+
+                if (root.TryGetProperty("rules", out var rulesProp) && rulesProp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var ruleEl in rulesProp.EnumerateArray())
+                    {
+                        AddEvidenceFromRuleElement(ruleEl, list);
+                    }
+                }
+                else if (root.TryGetProperty("identifier", out _))
+                {
+                    AddEvidenceFromRuleElement(root, list);
+                }
+            }
+            catch
+            {
+                // Ignore malformed lines
+            }
+        }
+    }
+
+    private static void AddEvidenceFromRuleElement(JsonElement ruleEl, List<EvidenceItem> results)
+    {
+        string ruleName = ruleEl.TryGetProperty("identifier", out var idProp)
+            ? idProp.GetString() ?? "UnknownRule"
+            : "UnknownRule";
+
+        string description = $"命中 YARA-X 特徵規則: {ruleName}";
+        int score = 65;
+        string mitre = string.Empty;
+
+        if (ruleEl.TryGetProperty("meta", out var metaProp) || ruleEl.TryGetProperty("metadata", out metaProp))
+        {
+            if (metaProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in metaProp.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Array && item.GetArrayLength() >= 2)
+                    {
+                        var key = item[0].GetString() ?? "";
+                        var val = item[1];
+                        ApplyMeta(key, val, ref description, ref score, ref mitre);
+                    }
+                    else if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        if (item.TryGetProperty("identifier", out var k) && item.TryGetProperty("value", out var v))
+                        {
+                            ApplyMeta(k.GetString() ?? "", v, ref description, ref score, ref mitre);
+                        }
+                    }
+                }
+            }
+            else if (metaProp.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in metaProp.EnumerateObject())
+                {
+                    ApplyMeta(prop.Name, prop.Value, ref description, ref score, ref mitre);
+                }
+            }
+        }
+
+        results.Add(new EvidenceItem
+        {
+            Layer = "L1-YARA",
+            Engine = "YARA-X",
+            RuleName = ruleName,
+            Description = description,
+            ScoreDelta = score,
+            Details = string.IsNullOrEmpty(mitre) ? "YARA-X 預編譯高速規則引擎比對命中" : $"MITRE ATT&CK: {mitre}"
+        });
+    }
+
+    private static void ApplyMeta(string key, JsonElement val, ref string description, ref int score, ref string mitre)
+    {
+        if (key.Equals("description", StringComparison.OrdinalIgnoreCase) && val.ValueKind == JsonValueKind.String)
+        {
+            description = val.GetString() ?? description;
+        }
+        else if (key.Equals("score", StringComparison.OrdinalIgnoreCase) && val.ValueKind == JsonValueKind.Number && val.TryGetInt32(out int parsed))
+        {
+            score = Math.Clamp(parsed, 10, 100);
+        }
+        else if (key.Equals("mitre", StringComparison.OrdinalIgnoreCase) && val.ValueKind == JsonValueKind.String)
+        {
+            mitre = val.GetString() ?? string.Empty;
+        }
+    }
+
+    private static string? LocateExecutable(string? customPath)
+    {
+        if (!string.IsNullOrWhiteSpace(customPath) && File.Exists(customPath))
+        {
+            return customPath;
+        }
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var candidates = new List<string>
+        {
+            // Portable bundled tool ALWAYS takes highest priority
+            Path.Combine(AppContext.BaseDirectory, "tools", "yr.exe"),
+            Path.Combine(localAppData, "Microsoft", "WinGet", "Links", "yr.exe"),
+            @"C:\Program Files\YARA-X\yr.exe"
+        };
+
+        var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var dir in pathEnv.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            candidates.Add(Path.Combine(dir.Trim(), "yr.exe"));
+        }
+
+        var wingetPackages = Path.Combine(localAppData, "Microsoft", "WinGet", "Packages");
+        if (Directory.Exists(wingetPackages))
+        {
+            try
+            {
+                foreach (var dir in Directory.GetDirectories(wingetPackages, "VirusTotal.YARA-X*"))
+                {
+                    candidates.Add(Path.Combine(dir, "yr.exe"));
+                }
+            }
+            catch { }
+        }
+
+        return candidates.FirstOrDefault(File.Exists);
+    }
+}

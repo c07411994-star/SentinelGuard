@@ -1,0 +1,782 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using SentinelGuard.Core.Engines.L0;
+using SentinelGuard.Core.Engines.L1;
+using SentinelGuard.Core.Engines.L2;
+using SentinelGuard.Core.Engines.L3;
+using SentinelGuard.Core.Models;
+
+namespace SentinelGuard.Core.Services;
+
+/// <summary>
+/// Unified 4-Layer Funnel Scan Orchestrator (Commercial-Grade Quick Scan + Deep Scan):
+///   - Quick Scan: Targets active running process binaries + Startup items + Desktop/Downloads (depth <= 2)
+///     high-risk executables & scripts, pruning massive AI/dev venvs and skipping unnecessary SHA-256 I/O.
+///   - Folder/Deep Scan: Scans full directory trees thoroughly with pre-compiled batched YARA-X and ClamAV.
+/// </summary>
+public sealed class ScanOrchestrator : IDisposable
+{
+    private static readonly HashSet<string> PureMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".m4v", ".flv",
+        ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".wma",
+        ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".heic", ".ico", ".tiff", ".psd",
+        ".ttf", ".otf", ".woff", ".woff2"
+    };
+
+    private static readonly HashSet<string> QuickScanRiskExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".dll", ".scr", ".msi", ".msp", ".com", ".pif", ".cpl", ".sys",
+        ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".hta", ".wsf",
+        ".lnk", ".jar", ".docm", ".xlsm", ".pptm", ".reg"
+    };
+
+    private static readonly HashSet<string> PrunedDevDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env",
+        "site-packages", "__pycache__", ".conda", "conda", "miniconda3", "anaconda3",
+        "include", "torch", "cuda", "cudnn", "models", "checkpoints", "loras",
+        "embeddings", "vae", "safetensors", "wheels", "cache", ".cache"
+    };
+
+    public bool IsPortableMode { get; }
+    public string AppDataDirectory { get; }
+    public SettingsService Settings { get; }
+    public ScanCacheService Cache { get; }
+    public PeHeuristicAnalyzer PeAnalyzer { get; }
+    public YaraXEngine YaraX { get; }
+    public ClamAvEngine ClamAv { get; }
+    public CloudReputationService Cloud { get; }
+    public QuarantineService Quarantine { get; }
+    public SigmaRuleEngine Sigma { get; }
+    public SysmonMonitorService BehaviorMonitor { get; }
+    public NetworkMonitorService NetworkMonitor { get; }
+    public RealtimeMonitorService RealtimeMonitor { get; }
+    public AutoUpdateService AutoUpdater { get; }
+    public AppUpdateService AppUpdater { get; }
+
+    public ScanOrchestrator(string? rulesBaseDir = null, string? appDataOverride = null)
+    {
+        IsPortableMode = appDataOverride is null && DetectPortableMode();
+        AppDataDirectory = appDataOverride ?? (IsPortableMode
+            ? Path.Combine(AppContext.BaseDirectory, "data")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SentinelGuard"));
+        Directory.CreateDirectory(AppDataDirectory);
+
+        var rulesRoot = ResolveRulesDirectory(rulesBaseDir, AppDataDirectory);
+        var yaraDir = Path.Combine(rulesRoot, "yara");
+        var sigmaFile = Path.Combine(rulesRoot, "sigma", "windows_behavior_rules.json");
+        var netSeedFile = Path.Combine(rulesRoot, "network", "malicious_ips.txt");
+
+        Settings = new SettingsService(AppDataDirectory);
+        Cache = new ScanCacheService(AppDataDirectory);
+        PeAnalyzer = new PeHeuristicAnalyzer();
+        YaraX = new YaraXEngine(yaraDir, AppDataDirectory, Settings.Current.CustomYaraXPath);
+        ClamAv = new ClamAvEngine(AppDataDirectory, Settings.Current.CustomClamAvDir);
+        Cloud = new CloudReputationService();
+        Quarantine = new QuarantineService(AppDataDirectory);
+        Sigma = new SigmaRuleEngine(sigmaFile);
+        BehaviorMonitor = new SysmonMonitorService(Sigma);
+        NetworkMonitor = new NetworkMonitorService(netSeedFile, AppDataDirectory);
+        RealtimeMonitor = new RealtimeMonitorService(this);
+        AutoUpdater = new AutoUpdateService(this);
+        AppUpdater = new AppUpdateService();
+    }
+
+    public async Task<EngineHealthStatus> GetHealthStatusAsync(CancellationToken cancellationToken = default)
+    {
+        bool clamdUp = ClamAv.IsInstalled && await ClamAv.PingClamdAsync(
+            Settings.Current.ClamdHost, Settings.Current.ClamdPort, cancellationToken);
+        var (sysmonInstalled, sysmonRunning) = SysmonMonitorService.CheckSysmonStatus();
+
+        return new EngineHealthStatus
+        {
+            CacheReady = true,
+            CacheEntryCount = Cache.GetEntryCount(),
+            YaraXAvailable = YaraX.IsAvailable,
+            YaraXPath = YaraX.ExecutablePath ?? string.Empty,
+            YaraXVersion = YaraX.Version,
+            YaraRuleFileCount = YaraX.GetRuleFiles().Length,
+            ClamAvAvailable = ClamAv.IsInstalled,
+            ClamAvDirectory = ClamAv.ClamAvDirectory ?? string.Empty,
+            ClamdRunning = clamdUp,
+            ClamAvVersion = ClamAv.Version,
+            ClamDatabasePresent = ClamAv.HasVirusDatabase(),
+            SysmonInstalled = sysmonInstalled,
+            SysmonRunning = sysmonRunning,
+            SigmaRuleCount = Sigma.Rules.Count,
+            QuarantineCount = Quarantine.GetAllRecords().Count,
+            RealtimeMonitorActive = RealtimeMonitor.IsRunning,
+            BehaviorMonitorActive = BehaviorMonitor.IsRunning,
+            NetworkMonitorActive = NetworkMonitor.IsRunning,
+            ActiveOutboundConnections = NetworkMonitor.LatestConnections.Count,
+            MaliciousIpCount = NetworkMonitor.MaliciousIpCount
+        };
+    }
+
+    public bool IsExcluded(string path)
+    {
+        if (IsPortableMode && path.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        foreach (var ex in Settings.Current.ExcludedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(ex)) continue;
+            if (path.StartsWith(ex, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public bool ShouldFastSkipMedia(string filePath, bool forceDeepScan)
+    {
+        if (forceDeepScan || !Settings.Current.SkipMediaFilesInQuickScan) return false;
+        var ext = Path.GetExtension(filePath);
+        return !string.IsNullOrEmpty(ext) && PureMediaExtensions.Contains(ext);
+    }
+
+    public async Task<FileScanReport> ScanFileAsync(
+        string filePath,
+        bool forceDeepScan = false,
+        bool? clamdAvailableHint = null,
+        List<EvidenceItem>? precomputedYaraHits = null,
+        bool skipIndividualYara = false,
+        bool quickScanMode = false,
+        CancellationToken cancellationToken = default)
+    {
+        var sw = Stopwatch.StartNew();
+        var report = new FileScanReport { FilePath = filePath };
+
+        try
+        {
+            if (!File.Exists(filePath))
+            {
+                report.ErrorMessage = "檔案不存在";
+                return report;
+            }
+
+            if (IsExcluded(filePath) && !forceDeepScan)
+            {
+                report.ScanDurationMs = sw.ElapsedMilliseconds;
+                return report;
+            }
+
+            var fi = new FileInfo(filePath);
+            report.FileSize = fi.Length;
+            int sizeLimitMb = quickScanMode ? Math.Min(25, Math.Max(5, Settings.Current.MaxScanFileSizeMb)) : Math.Max(1, Settings.Current.MaxScanFileSizeMb);
+            long maxBytes = sizeLimitMb * 1024L * 1024L;
+            if (fi.Length == 0 || fi.Length > maxBytes)
+            {
+                report.ScanDurationMs = sw.ElapsedMilliseconds;
+                return report;
+            }
+
+            // === L0: Persistent Clean Cache ===
+            long mtimeTicks = fi.LastWriteTimeUtc.Ticks;
+            if (!forceDeepScan && Settings.Current.EnableHashCache &&
+                Cache.TryGetCachedCleanReport(filePath, fi.Length, mtimeTicks, out var cached) &&
+                cached is not null)
+            {
+                cached.ScanDurationMs = sw.ElapsedMilliseconds;
+                return cached;
+            }
+
+            // === L0: Fast-skip pure media files during Quick/Normal Scan ===
+            if (ShouldFastSkipMedia(filePath, forceDeepScan))
+            {
+                report.ThreatLevel = ThreatLevel.Clean;
+                if (Settings.Current.EnableHashCache)
+                {
+                    Cache.UpsertCleanReport(report, mtimeTicks);
+                }
+                return report;
+            }
+
+            // === L0: Windows Authenticode Signature Check ===
+            if (AuthenticodeVerifier.IsSignableExtension(filePath))
+            {
+                var sig = AuthenticodeVerifier.Verify(filePath);
+                report.IsSigned = sig.IsSigned;
+                report.IsSignatureValid = sig.IsValid;
+                report.SignerName = sig.SignerName;
+
+                if (sig.IsSigned && !sig.IsValid)
+                {
+                    report.Evidences.Add(new EvidenceItem
+                    {
+                        Layer = "L0-Trust",
+                        Engine = "Authenticode",
+                        RuleName = "Invalid_Digital_Signature",
+                        Description = $"檔案含數位簽章但驗證失敗 ({sig.StatusMessage})",
+                        ScoreDelta = 30,
+                        Details = $"簽署者宣告: {sig.SignerName}"
+                    });
+                }
+            }
+
+            bool fastTrustedSkip = !forceDeepScan && Settings.Current.TrustValidSignedBinaries && report.IsSignatureValid;
+
+            // === L1: Native PE / Script Heuristic & EICAR ===
+            if (Settings.Current.EnablePeHeuristics)
+            {
+                var (entropy, l1Evidences) = PeAnalyzer.Analyze(filePath, report.IsSignatureValid);
+                report.Entropy = entropy;
+                report.Evidences.AddRange(l1Evidences);
+            }
+
+            // === L1: VirusTotal YARA-X (uses batch results when available) ===
+            if (!fastTrustedSkip && Settings.Current.EnableYaraX && YaraX.IsAvailable)
+            {
+                if (precomputedYaraHits is not null)
+                {
+                    report.Evidences.AddRange(precomputedYaraHits);
+                }
+                else if (!skipIndividualYara)
+                {
+                    var yaraHits = await YaraX.ScanFileAsync(filePath, Settings.Current.LowCpuModeEnabled, cancellationToken);
+                    report.Evidences.AddRange(yaraHits);
+                }
+            }
+
+            // === L2: ClamAV (clamd RAM daemon or fallback clamscan) ===
+            if (!fastTrustedSkip && Settings.Current.EnableClamAv && ClamAv.IsInstalled)
+            {
+                bool clamdUp = clamdAvailableHint ?? await ClamAv.PingClamdAsync(
+                    Settings.Current.ClamdHost, Settings.Current.ClamdPort, cancellationToken);
+
+                if (clamdUp && (!quickScanMode || fi.Length <= 25L * 1024 * 1024))
+                {
+                    var clamHit = await ClamAv.ScanFileViaClamdAsync(
+                        filePath, Settings.Current.ClamdHost, Settings.Current.ClamdPort, cancellationToken);
+                    if (clamHit is not null)
+                    {
+                        report.Evidences.Add(clamHit);
+                    }
+                }
+                else if ((forceDeepScan || Settings.Current.UseClamScanFallback) && ClamAv.HasVirusDatabase())
+                {
+                    var fallbackHit = await ClamAv.ScanFileViaClamScanFallbackAsync(filePath, cancellationToken);
+                    if (fallbackHit is not null)
+                    {
+                        report.Evidences.Add(fallbackHit);
+                    }
+                }
+            }
+
+            // Lazy SHA-256: only pay full-file disk hashing cost when needed
+            // (deep scan, cloud lookup, or suspicious/threat file for quarantine/evidence)
+            bool needSha256 = forceDeepScan || Settings.Current.EnableCloudHashLookup || report.Evidences.Count > 0;
+            if (needSha256)
+            {
+                report.Sha256 = await ComputeSha256Async(filePath, cancellationToken);
+            }
+
+            // === L2: Privacy-First Cloud Reputation (Hash-Only) ===
+            if (Settings.Current.EnableCloudHashLookup && (!fastTrustedSkip || report.Evidences.Count > 0))
+            {
+                var cloudHit = await Cloud.LookupHashAsync(
+                    report.Sha256, Settings.Current.VirusTotalApiKey, cancellationToken);
+                if (cloudHit is not null)
+                {
+                    report.Evidences.Add(cloudHit);
+                }
+            }
+
+            // Aggregate transparent risk score (0–100)
+            int totalScore = Math.Clamp(report.Evidences.Sum(e => e.ScoreDelta), 0, 100);
+            report.RiskScore = totalScore;
+            report.ThreatLevel = ClassifyScore(totalScore);
+
+            if (report.ThreatLevel == ThreatLevel.Clean && Settings.Current.EnableHashCache)
+            {
+                Cache.UpsertCleanReport(report, mtimeTicks);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            report.ErrorMessage = ex.Message;
+        }
+        finally
+        {
+            sw.Stop();
+            report.ScanDurationMs = sw.ElapsedMilliseconds;
+            report.ScannedAtUtc = DateTime.UtcNow;
+        }
+
+        return report;
+    }
+
+    /// <summary>
+    /// Fast, commercial-grade Quick Scan:
+    /// 1. All active running user-space process executables (catches live threats anywhere on disk!)
+    /// 2. Startup & CommonStartup folders (full depth)
+    /// 3. Desktop & Downloads (depth <= 2, high-risk executable/script extensions, pruning AI/dev venvs)
+    /// </summary>
+    public async Task<List<FileScanReport>> RunQuickScanAsync(
+        Action<ScanProgressInfo>? onProgress = null,
+        Action<FileScanReport>? onThreatFound = null,
+        CancellationToken cancellationToken = default)
+    {
+        onProgress?.Invoke(new ScanProgressInfo { TotalFiles = 0, ScannedFiles = 0, CurrentFile = "正在鎖定執行中程式、啟動項與高風險下載檔..." });
+
+        var filesToScan = await Task.Run(() =>
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Running user-space processes
+            foreach (var procPath in GetRunningUserProcessPaths())
+            {
+                if (!IsExcluded(procPath) && File.Exists(procPath))
+                {
+                    set.Add(procPath);
+                }
+            }
+
+            // 2. Startup folders (all depths, all files)
+            foreach (var startupDir in new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)
+            })
+            {
+                if (!string.IsNullOrWhiteSpace(startupDir) && Directory.Exists(startupDir))
+                {
+                    EnumerateFilesSafely(startupDir, set, maxDepth: 4, highRiskExtensionsOnly: false, cancellationToken);
+                }
+            }
+
+            // 3. Desktop & Downloads (bounded depth <= 2 + high-risk extensions + pruned dev/AI venvs)
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            foreach (var dir in new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Path.Combine(userProfile, "Downloads")
+            })
+            {
+                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                {
+                    EnumerateFilesSafely(dir, set, maxDepth: 2, highRiskExtensionsOnly: true, cancellationToken);
+                }
+            }
+
+            return set.ToList();
+        }, cancellationToken);
+
+        return await ScanFileListInternalAsync(
+            filesToScan,
+            forceDeepScan: false,
+            quickScanMode: true,
+            onProgress,
+            onThreatFound,
+            cancellationToken);
+    }
+
+    public async Task<List<FileScanReport>> ScanFoldersAsync(
+        IEnumerable<string> targetPaths,
+        bool forceDeepScan = false,
+        Action<ScanProgressInfo>? onProgress = null,
+        Action<FileScanReport>? onThreatFound = null,
+        CancellationToken cancellationToken = default)
+    {
+        onProgress?.Invoke(new ScanProgressInfo { TotalFiles = 0, ScannedFiles = 0, CurrentFile = "正在探索目標資料夾檔案..." });
+
+        var filesToScan = await Task.Run(() =>
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var target in targetPaths.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (File.Exists(target))
+                {
+                    set.Add(target);
+                }
+                else if (Directory.Exists(target))
+                {
+                    EnumerateFilesSafely(target, set, maxDepth: 32, highRiskExtensionsOnly: false, cancellationToken);
+                }
+            }
+            return set.ToList();
+        }, cancellationToken);
+
+        return await ScanFileListInternalAsync(
+            filesToScan,
+            forceDeepScan,
+            quickScanMode: false,
+            onProgress,
+            onThreatFound,
+            cancellationToken);
+    }
+
+    private async Task<List<FileScanReport>> ScanFileListInternalAsync(
+        List<string> filesToScan,
+        bool forceDeepScan,
+        bool quickScanMode,
+        Action<ScanProgressInfo>? onProgress,
+        Action<FileScanReport>? onThreatFound,
+        CancellationToken cancellationToken)
+    {
+        bool lowCpu = Settings.Current.LowCpuModeEnabled;
+        int total = filesToScan.Count;
+        var reports = new ConcurrentBag<FileScanReport>();
+        int scanned = 0;
+        int threats = 0;
+        int cacheHits = 0;
+
+        onProgress?.Invoke(new ScanProgressInfo { TotalFiles = total, ScannedFiles = 0, CurrentFile = $"L0 快取預篩選中（共 {total} 個目標檔）..." });
+
+        // === Phase 1: Instant L0 Cache Pre-Filter ===
+        var uncachedFiles = new List<string>();
+        var yaraCandidates = new List<string>();
+        int sizeLimitMb = quickScanMode ? Math.Min(25, Math.Max(5, Settings.Current.MaxScanFileSizeMb)) : Math.Max(1, Settings.Current.MaxScanFileSizeMb);
+        long maxBytes = sizeLimitMb * 1024L * 1024L;
+
+        foreach (var file in filesToScan)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var fi = new FileInfo(file);
+                if (!fi.Exists || fi.Length == 0 || fi.Length > maxBytes)
+                {
+                    Interlocked.Increment(ref scanned);
+                    continue;
+                }
+
+                if (!forceDeepScan && Settings.Current.EnableHashCache &&
+                    Cache.TryGetCachedCleanReport(file, fi.Length, fi.LastWriteTimeUtc.Ticks, out var cached) &&
+                    cached is not null)
+                {
+                    reports.Add(cached);
+                    Interlocked.Increment(ref scanned);
+                    Interlocked.Increment(ref cacheHits);
+                    continue;
+                }
+
+                uncachedFiles.Add(file);
+                if (!ShouldFastSkipMedia(file, forceDeepScan))
+                {
+                    yaraCandidates.Add(file);
+                }
+            }
+            catch
+            {
+                Interlocked.Increment(ref scanned);
+            }
+        }
+
+        onProgress?.Invoke(new ScanProgressInfo
+        {
+            TotalFiles = total,
+            ScannedFiles = Volatile.Read(ref scanned),
+            CacheHits = Volatile.Read(ref cacheHits),
+            CurrentFile = yaraCandidates.Count > 0
+                ? $"L1 YARA-X 批次預掃描中（共 {yaraCandidates.Count} 檔）..."
+                : "完成快取比對..."
+        });
+
+        // === Phase 2: ONE Batched YARA-X Scan (--compiled-rules + --scan-list) ===
+        var batchYaraMap = new Dictionary<string, List<EvidenceItem>>(StringComparer.OrdinalIgnoreCase);
+        bool usedBatchYara = false;
+
+        if (Settings.Current.EnableYaraX && YaraX.IsAvailable && yaraCandidates.Count > 0)
+        {
+            usedBatchYara = true;
+            const int chunkSize = 500;
+            for (int i = 0; i < yaraCandidates.Count; i += chunkSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var chunk = yaraCandidates.Skip(i).Take(chunkSize).ToList();
+                var chunkHits = await YaraX.ScanBatchAsync(chunk, lowCpu, cancellationToken);
+                foreach (var kv in chunkHits)
+                {
+                    batchYaraMap[kv.Key] = kv.Value;
+                }
+            }
+        }
+
+        // === Phase 3: L0 Authenticode + L1 PE/Script + L2 ClamAV/Cloud ===
+        bool clamdUp = Settings.Current.EnableClamAv && ClamAv.IsInstalled &&
+                       await ClamAv.PingClamdAsync(Settings.Current.ClamdHost, Settings.Current.ClamdPort, cancellationToken);
+
+        var parallelOpts = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = lowCpu ? Math.Clamp(Environment.ProcessorCount / 3, 2, 4) : Math.Clamp(Environment.ProcessorCount / 2, 2, 6),
+            CancellationToken = cancellationToken
+        };
+
+        await Parallel.ForEachAsync(uncachedFiles, parallelOpts, async (file, ct) =>
+        {
+            var prevPriority = Thread.CurrentThread.Priority;
+            if (lowCpu)
+            {
+                try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; } catch { }
+            }
+
+            try
+            {
+                batchYaraMap.TryGetValue(file, out var yaraHits);
+                var r = await ScanFileAsync(
+                    file,
+                    forceDeepScan,
+                    clamdUp,
+                    precomputedYaraHits: yaraHits,
+                    skipIndividualYara: usedBatchYara,
+                    quickScanMode: quickScanMode,
+                    cancellationToken: ct);
+                reports.Add(r);
+
+                int curScanned = Interlocked.Increment(ref scanned);
+                if (r.ThreatLevel >= ThreatLevel.Medium)
+                {
+                    Interlocked.Increment(ref threats);
+                    onThreatFound?.Invoke(r);
+                }
+
+                if (curScanned % 4 == 0 || curScanned == total || r.ThreatLevel >= ThreatLevel.Medium)
+                {
+                    onProgress?.Invoke(new ScanProgressInfo
+                    {
+                        TotalFiles = total,
+                        ScannedFiles = curScanned,
+                        ThreatsFound = Volatile.Read(ref threats),
+                        CacheHits = Volatile.Read(ref cacheHits),
+                        CurrentFile = file
+                    });
+                }
+            }
+            finally
+            {
+                if (lowCpu)
+                {
+                    try { Thread.CurrentThread.Priority = prevPriority; } catch { }
+                }
+            }
+        });
+
+        Cache.FlushIfDirty();
+
+        return reports
+            .OrderByDescending(r => r.RiskScore)
+            .ThenBy(r => r.FilePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public List<string> GetQuickScanTargets()
+    {
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var targets = new[]
+        {
+            Path.Combine(userProfile, "Downloads"),
+            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup)
+        };
+
+        return targets
+            .Where(p => !string.IsNullOrWhiteSpace(p) && Directory.Exists(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private void EnumerateFilesSafely(
+        string rootDir,
+        HashSet<string> output,
+        int maxDepth,
+        bool highRiskExtensionsOnly,
+        CancellationToken ct)
+    {
+        var stack = new Stack<(string Dir, int Depth)>();
+        stack.Push((rootDir, 0));
+
+        while (stack.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (dir, depth) = stack.Pop();
+            if (IsExcluded(dir)) continue;
+
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(dir))
+                {
+                    if (IsExcluded(file)) continue;
+
+                    if (highRiskExtensionsOnly)
+                    {
+                        var ext = Path.GetExtension(file);
+                        bool isEicarLike = Path.GetFileName(file).Contains("eicar", StringComparison.OrdinalIgnoreCase);
+                        if (!isEicarLike && (string.IsNullOrEmpty(ext) || !QuickScanRiskExtensions.Contains(ext)))
+                        {
+                            continue;
+                        }
+                    }
+
+                    output.Add(file);
+                }
+            }
+            catch { }
+
+            if (depth >= maxDepth) continue;
+
+            try
+            {
+                foreach (var sub in Directory.EnumerateDirectories(dir))
+                {
+                    var name = Path.GetFileName(sub);
+                    if (PrunedDevDirectoryNames.Contains(name)) continue;
+                    stack.Push((sub, depth + 1));
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static List<string> GetRunningUserProcessPaths()
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+
+        foreach (var proc in Process.GetProcesses())
+        {
+            try
+            {
+                string? path = TryGetProcessPath(proc.Id);
+                if (!string.IsNullOrWhiteSpace(path) &&
+                    !path.StartsWith(windowsDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    paths.Add(path);
+                }
+            }
+            catch { }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+
+        return paths.ToList();
+    }
+
+    private static string? TryGetProcessPath(int pid)
+    {
+        if (pid <= 4) return null;
+        IntPtr hProc = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (hProc == IntPtr.Zero) return null;
+
+        try
+        {
+            var sb = new StringBuilder(1024);
+            int size = sb.Capacity;
+            return QueryFullProcessImageNameW(hProc, 0, sb, ref size) ? sb.ToString(0, size) : null;
+        }
+        finally
+        {
+            CloseHandle(hProc);
+        }
+    }
+
+    private static ThreatLevel ClassifyScore(int score) => score switch
+    {
+        >= 80 => ThreatLevel.Critical,
+        >= 55 => ThreatLevel.High,
+        >= 30 => ThreatLevel.Medium,
+        >= 15 => ThreatLevel.Low,
+        _ => ThreatLevel.Clean
+    };
+
+    private static async Task<string> ComputeSha256Async(string filePath, CancellationToken ct)
+    {
+        await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, true);
+        var hash = await SHA256.HashDataAsync(fs, ct);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static bool DetectPortableMode()
+    {
+        var baseDir = AppContext.BaseDirectory;
+        return File.Exists(Path.Combine(baseDir, "portable.flag")) ||
+               Directory.Exists(Path.Combine(baseDir, "tools"));
+    }
+
+    private static string ResolveRulesDirectory(string? explicitDir, string appDataDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitDir) && Directory.Exists(explicitDir))
+        {
+            return explicitDir;
+        }
+
+        var candidates = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "rules"),
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "rules")),
+            Path.Combine(Environment.CurrentDirectory, "rules")
+        };
+
+        var found = candidates.FirstOrDefault(dir =>
+            Directory.Exists(Path.Combine(dir, "yara")) &&
+            Directory.Exists(Path.Combine(dir, "sigma")));
+
+        if (found is not null) return found;
+
+        var userRulesRoot = Path.Combine(appDataDirectory, "rules");
+        var yaraDir = Path.Combine(userRulesRoot, "yara");
+        var sigmaDir = Path.Combine(userRulesRoot, "sigma");
+        var netDir = Path.Combine(userRulesRoot, "network");
+        Directory.CreateDirectory(yaraDir);
+        Directory.CreateDirectory(sigmaDir);
+        Directory.CreateDirectory(netDir);
+
+        ExtractEmbeddedResourceIfMissing(
+            "SentinelGuard.Core.DefaultRules.sentinel_core.yar",
+            Path.Combine(yaraDir, "sentinel_core.yar"));
+        ExtractEmbeddedResourceIfMissing(
+            "SentinelGuard.Core.DefaultRules.windows_behavior_rules.json",
+            Path.Combine(sigmaDir, "windows_behavior_rules.json"));
+        ExtractEmbeddedResourceIfMissing(
+            "SentinelGuard.Core.DefaultRules.malicious_ips.txt",
+            Path.Combine(netDir, "malicious_ips.txt"));
+
+        return userRulesRoot;
+    }
+
+    private static void ExtractEmbeddedResourceIfMissing(string resourceName, string destinationPath)
+    {
+        if (File.Exists(destinationPath)) return;
+        try
+        {
+            using var stream = typeof(ScanOrchestrator).Assembly.GetManifestResourceStream(resourceName);
+            if (stream is null) return;
+            using var fs = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
+            stream.CopyTo(fs);
+        }
+        catch { }
+    }
+
+    public void Dispose()
+    {
+        AutoUpdater.Dispose();
+        NetworkMonitor.Dispose();
+        RealtimeMonitor.Dispose();
+        BehaviorMonitor.Dispose();
+        ClamAv.StopManagedClamd();
+        Cache.Dispose();
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+}
