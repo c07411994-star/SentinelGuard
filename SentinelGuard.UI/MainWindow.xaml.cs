@@ -269,31 +269,34 @@ public partial class MainWindow : Window
             if (status.ClamAvAvailable && status.ClamdRunning)
             {
                 SetBadgePill(HomeEngineBadgeBg, HomeEngineBadge, true, "常駐中");
-                HomeEngineDesc.Text = $"ClamAV 常駐 + YARA-X ({status.YaraRuleFileCount} 份規則)";
+                HomeEngineDesc.Text = "ClamAV 常駐 · YARA 就緒";
             }
             else if (status.ClamAvAvailable && status.ClamDatabasePresent)
             {
                 SetBadgePill(HomeEngineBadgeBg, HomeEngineBadge, true, "省電待命");
-                HomeEngineDesc.Text = $"離線病毒庫就緒 + {status.YaraRuleFileCount} 份 YARA 規則";
+                HomeEngineDesc.Text = "離線病毒庫與規則就緒";
             }
             else if (status.YaraXAvailable)
             {
                 SetBadgePill(HomeEngineBadgeBg, HomeEngineBadge, null, "待更新庫");
-                HomeEngineDesc.Text = $"YARA-X 就緒，ClamAV 病毒庫待下載";
+                HomeEngineDesc.Text = "YARA 就緒 · 待下載病毒庫";
             }
             else
             {
                 SetBadgePill(HomeEngineBadgeBg, HomeEngineBadge, null, "原生啟發");
-                HomeEngineDesc.Text = "PE 與腳本啟發式分析運作中";
+                HomeEngineDesc.Text = "PE 與腳本分析運作中";
             }
 
             // Hero Status
             bool protectedNow = status.RealtimeMonitorActive || netOrBeh;
             HomeShieldHalo.Background = protectedNow ? BrushHex("#102C28") : BrushHex("#2B2110");
             HomeShieldHalo.BorderBrush = protectedNow ? BrushHex("#1F5C52") : BrushHex("#785315");
+            HomeShieldVector.Stroke = protectedNow ? BrushHex("#34D399") : BrushHex("#FBBF24");
             HomeHeroTitle.Text = protectedNow ? "您的電腦受到保護" : "部分背景防護已暫停";
             HomeHeroSubtitle.Text = protectedNow
-                ? $"已快取 {status.CacheEntryCount:N0} 個安全檔，即時防護與對外連線監控運作中。"
+                ? (status.CacheEntryCount > 0
+                    ? $"已快取 {status.CacheEntryCount:N0} 個安全檔，即時防護與對外連線監控運作中。"
+                    : "即時防護與對外連線監控運作中，隨時可一鍵快速檢測。")
                 : "背景監控目前未啟用，您仍可隨時手動執行快速或資料夾掃描。";
 
             // Settings ClamAV Status

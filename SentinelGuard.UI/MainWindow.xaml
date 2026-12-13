@@ -23,7 +23,14 @@
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
-                    <Image Grid.Column="0" Source="Assets/SentinelGuard.ico" Width="30" Height="30" Margin="0,0,11,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    <Border Grid.Column="0" Width="32" Height="32" CornerRadius="8" Background="#0F2D28" BorderBrush="#2DD4BF" BorderThickness="1.2" Margin="0,0,11,0">
+                        <Viewbox Width="18" Height="18">
+                            <Path Data="M12,2 L20,5.5 L20,11.5 C20,16.5 16.5,20.8 12,22 C7.5,20.8 4,16.5 4,11.5 L4,5.5 Z M8.8,12 L11.2,14.4 L15.8,9.4"
+                                  Stroke="#5EEAD4" StrokeThickness="2" Fill="Transparent"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                  Width="24" Height="24"/>
+                        </Viewbox>
+                    </Border>
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                         <TextBlock Text="SentinelGuard" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
                         <TextBlock x:Name="BrandSubtitle" Text="多引擎防護" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,1,0,0"/>
@@ -80,7 +87,13 @@
                     <Border x:Name="HomeShieldHalo" Width="76" Height="76" CornerRadius="20"
                             Background="#102C28" BorderBrush="#1F5C52" BorderThickness="1.5"
                             HorizontalAlignment="Center" Margin="0,0,0,18">
-                        <Image Source="Assets/SentinelGuard.ico" Width="44" Height="44" RenderOptions.BitmapScalingMode="HighQuality"/>
+                        <Viewbox Width="40" Height="40">
+                            <Path x:Name="HomeShieldVector"
+                                  Data="M12,2 L20,5.5 L20,11.5 C20,16.5 16.5,20.8 12,22 C7.5,20.8 4,16.5 4,11.5 L4,5.5 Z M8.8,12 L11.2,14.4 L15.8,9.4"
+                                  Stroke="#34D399" StrokeThickness="1.9" Fill="Transparent"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                  Width="24" Height="24"/>
+                        </Viewbox>
                     </Border>
 
                     <TextBlock x:Name="HomeHeroTitle" Text="您的電腦受到保護" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center"/>
