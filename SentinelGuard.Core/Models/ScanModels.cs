@@ -201,7 +201,8 @@ public sealed class AppSettings
     public bool MinimizeToTrayOnClose { get; set; } = true;
     public bool AutoUpdateClamDbEnabled { get; set; } = true;
     public int AutoUpdateIntervalHours { get; set; } = 12;
-    public bool AutoStartClamdAfterUpdate { get; set; } = true;
+    public bool AutoStartClamdAfterUpdate { get; set; } = false;
+    public int ClamdIdleSleepMinutes { get; set; } = 5;
     public DateTime? LastClamDbUpdateUtc { get; set; }
     public string GitHubUpdateRepo { get; set; } = "c07411994-star/SentinelGuard";
     public bool AutoCheckAppUpdatesOnStartup { get; set; } = true;

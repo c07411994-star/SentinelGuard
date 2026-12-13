@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -137,6 +139,7 @@ public partial class MainWindow : Window
     {
         Hide();
         ShowInTaskbar = false;
+        TrimProcessMemory();
         if (showHint)
         {
             _hasShownTrayHint = true;
@@ -144,6 +147,17 @@ public partial class MainWindow : Window
                 "SentinelGuard 已縮小至右下角系統匣",
                 "即時防護、行為監控與定時病毒庫更新仍在背景運作。連點圖示可隨時開啟視窗，右鍵可完全結束。");
         }
+    }
+
+    private static void TrimProcessMemory()
+    {
+        try
+        {
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+            SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+        }
+        catch { }
     }
 
     private void RestoreFromTray()
@@ -200,7 +214,11 @@ public partial class MainWindow : Window
         ViewSettings.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
 
         if (NavQuarantine.IsChecked == true) RefreshQuarantineList();
-        if (NavNetwork.IsChecked == true) RefreshFirewallRulesList();
+        if (NavNetwork.IsChecked == true)
+        {
+            RefreshFirewallRulesList();
+            OnOutboundConnectionsUpdated(_orchestrator.NetworkMonitor.LatestConnections);
+        }
         if (NavDashboard.IsChecked == true || NavSettings.IsChecked == true)
         {
             _ = RefreshHealthStatusAsync();
@@ -474,6 +492,7 @@ public partial class MainWindow : Window
         {
             SetScanBusy(false);
             await RefreshHealthStatusAsync();
+            TrimProcessMemory();
         }
     }
 
@@ -766,6 +785,22 @@ public partial class MainWindow : Window
     {
         Dispatch(() =>
         {
+            // Skip heavy WPF DataGrid collection churn when window is hidden in tray or user is on another tab
+            if (!IsVisible)
+            {
+                return;
+            }
+
+            if (ViewDashboard.Visibility == Visibility.Visible && _orchestrator.NetworkMonitor.IsRunning)
+            {
+                NetDetail.Text = $"目前偵測 {connections.Count} 條對外 TCP 連線，載入 {_orchestrator.NetworkMonitor.MaliciousIpCount:N0} 筆惡意 C2 IP 情報";
+            }
+
+            if (ViewNetwork.Visibility != Visibility.Visible)
+            {
+                return;
+            }
+
             string? selectedKey = NetworkConnectionsGrid.SelectedItem is OutboundConnectionInfo sel
                 ? $"{sel.ProcessId}:{sel.RemoteEndpoint}"
                 : null;
@@ -790,11 +825,6 @@ public partial class MainWindow : Window
             NetworkStatusText.Text = _orchestrator.NetworkMonitor.IsRunning
                 ? $"監控中 — 目前 {connections.Count} 條對外連線（可疑 {suspiciousCount} 條）| 惡意 C2 IP 情報庫：{_orchestrator.NetworkMonitor.MaliciousIpCount:N0} 筆"
                 : "對外連線監控已暫停";
-
-            if (ViewDashboard.Visibility == Visibility.Visible && _orchestrator.NetworkMonitor.IsRunning)
-            {
-                NetDetail.Text = $"目前偵測 {connections.Count} 條對外 TCP 連線，載入 {_orchestrator.NetworkMonitor.MaliciousIpCount:N0} 筆惡意 C2 IP 情報";
-            }
         });
     }
 
@@ -1291,4 +1321,10 @@ public partial class MainWindow : Window
         if (Dispatcher.CheckAccess()) action();
         else Dispatcher.Invoke(action);
     }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
 }

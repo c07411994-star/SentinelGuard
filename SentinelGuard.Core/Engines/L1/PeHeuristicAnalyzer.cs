@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using SentinelGuard.Core.Models;
 
@@ -53,54 +54,61 @@ public sealed class PeHeuristicAnalyzer
         // 1. Check double-extension masquerading (e.g., report.pdf.exe)
         CheckDoubleExtension(fileInfo.Name, evidences);
 
-        // Read bounded sample (up to 4 MB) for fast L1 inspection
+        // Rent bounded buffer (up to 4 MB) from ArrayPool to prevent .NET Large Object Heap (LOH) bloat
         int maxRead = (int)Math.Min(fileInfo.Length, 4 * 1024 * 1024);
-        byte[] buffer = new byte[maxRead];
-        int bytesRead;
-        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(maxRead);
+        try
         {
-            bytesRead = fs.Read(buffer, 0, maxRead);
-        }
-
-        var span = buffer.AsSpan(0, bytesRead);
-
-        // 2. Check EICAR test file (small text files <= 128 bytes or containing exact signature)
-        if (bytesRead <= 4096)
-        {
-            var ascii = Encoding.ASCII.GetString(span);
-            if (ascii.Contains(BuildEicarSignature(), StringComparison.Ordinal))
+            int bytesRead;
+            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
-                evidences.Add(new EvidenceItem
-                {
-                    Layer = "L1-Static",
-                    Engine = "SentinelCore",
-                    RuleName = "EICAR-Test-File",
-                    Description = "偵測到標準 EICAR 防毒測試字串（無害測試樣本）",
-                    ScoreDelta = 100,
-                    Details = "符合歐洲電腦防毒協會 (EICAR) 標準測試特徵"
-                });
-                return (CalculateEntropy(span), evidences);
+                bytesRead = fs.Read(buffer, 0, maxRead);
             }
+
+            var span = buffer.AsSpan(0, bytesRead);
+
+            // 2. Check EICAR test file (small text files <= 128 bytes or containing exact signature)
+            if (bytesRead <= 4096)
+            {
+                var ascii = Encoding.ASCII.GetString(span);
+                if (ascii.Contains(BuildEicarSignature(), StringComparison.Ordinal))
+                {
+                    evidences.Add(new EvidenceItem
+                    {
+                        Layer = "L1-Static",
+                        Engine = "SentinelCore",
+                        RuleName = "EICAR-Test-File",
+                        Description = "偵測到標準 EICAR 防毒測試字串（無害測試樣本）",
+                        ScoreDelta = 100,
+                        Details = "符合歐洲電腦防毒協會 (EICAR) 標準測試特徵"
+                    });
+                    return (CalculateEntropy(span), evidences);
+                }
+            }
+
+            double entropy = CalculateEntropy(span);
+            var ext = fileInfo.Extension;
+            bool isPeMagic = bytesRead >= 64 && span[0] == 0x4D && span[1] == 0x5A; // "MZ"
+
+            // 3. PE binary inspection
+            if (isPeMagic)
+            {
+                AnalyzePeStructure(span, entropy, isValidlySigned, evidences);
+            }
+
+            // 4. Script heuristic inspection
+            if (ScriptExtensions.Contains(ext) && bytesRead <= 2 * 1024 * 1024)
+            {
+                var text = Encoding.UTF8.GetString(span);
+                AnalyzeScriptContent(text, ext, evidences);
+            }
+
+            return (entropy, evidences);
         }
-
-        double entropy = CalculateEntropy(span);
-        var ext = fileInfo.Extension;
-        bool isPeMagic = bytesRead >= 64 && span[0] == 0x4D && span[1] == 0x5A; // "MZ"
-
-        // 3. PE binary inspection
-        if (isPeMagic)
+        finally
         {
-            AnalyzePeStructure(span, entropy, isValidlySigned, evidences);
+            ArrayPool<byte>.Shared.Return(buffer);
         }
-
-        // 4. Script heuristic inspection
-        if (ScriptExtensions.Contains(ext) && bytesRead <= 2 * 1024 * 1024)
-        {
-            var text = Encoding.UTF8.GetString(span);
-            AnalyzeScriptContent(text, ext, evidences);
-        }
-
-        return (entropy, evidences);
     }
 
     private static void CheckDoubleExtension(string fileName, List<EvidenceItem> evidences)

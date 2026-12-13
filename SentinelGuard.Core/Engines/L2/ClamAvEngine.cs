@@ -18,6 +18,11 @@ public sealed class ClamAvEngine
     private readonly string _workDir;
     private readonly string _databaseDir;
     private Process? _managedClamdProcess;
+    private DateTime _lastClamdActivityUtc = DateTime.UtcNow;
+
+    public bool IsManagedClamdRunning => _managedClamdProcess is not null && !_managedClamdProcess.HasExited;
+    public DateTime LastClamdActivityUtc => _lastClamdActivityUtc;
+    public void TouchClamdActivity() => _lastClamdActivityUtc = DateTime.UtcNow;
 
     public string? ClamAvDirectory { get; private set; }
     public string? ClamdPath => ClamAvDirectory is null ? null : Path.Combine(ClamAvDirectory, "clamd.exe");
@@ -259,6 +264,7 @@ public sealed class ClamAvEngine
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
             _managedClamdProcess = proc;
+            _lastClamdActivityUtc = DateTime.UtcNow;
 
             onOutput?.Invoke("正在啟動 clamd 並載入病毒碼至記憶體（首次約需 10–25 秒）...");
 
@@ -307,6 +313,7 @@ public sealed class ClamAvEngine
         CancellationToken cancellationToken = default)
     {
         if (!File.Exists(filePath)) return null;
+        _lastClamdActivityUtc = DateTime.UtcNow;
 
         try
         {

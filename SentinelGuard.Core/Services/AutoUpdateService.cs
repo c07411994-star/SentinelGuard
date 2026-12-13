@@ -36,30 +36,48 @@ public sealed class AutoUpdateService : IDisposable
                 // Initial gentle delay so UI startup stays snappy
                 await Task.Delay(TimeSpan.FromSeconds(12), ct);
 
+                var lastUpdateCheckUtc = DateTime.MinValue;
                 while (!ct.IsCancellationRequested)
                 {
-                    if (_orchestrator.Settings.Current.AutoUpdateClamDbEnabled &&
-                        _orchestrator.ClamAv.IsInstalled &&
-                        IsUpdateDue())
+                    // 1. Check hourly for ClamAV DB updates
+                    if ((DateTime.UtcNow - lastUpdateCheckUtc).TotalMinutes >= 60)
                     {
-                        await RunUpdateNowAsync(silentMode: true, ct);
-                    }
-                    else if (_orchestrator.Settings.Current.AutoStartClamdAfterUpdate &&
-                             _orchestrator.ClamAv.IsInstalled &&
-                             _orchestrator.ClamAv.HasVirusDatabase())
-                    {
-                        var host = _orchestrator.Settings.Current.ClamdHost;
-                        var port = _orchestrator.Settings.Current.ClamdPort;
-                        if (!await _orchestrator.ClamAv.PingClamdAsync(host, port, ct))
+                        lastUpdateCheckUtc = DateTime.UtcNow;
+                        if (_orchestrator.Settings.Current.AutoUpdateClamDbEnabled &&
+                            _orchestrator.ClamAv.IsInstalled &&
+                            IsUpdateDue())
                         {
-                            OutputLine?.Invoke("[離線常駐] 偵測到隨附 ClamAV 病毒庫，自動啟動 clamd 常駐引擎...");
-                            await _orchestrator.ClamAv.StartClamdAsync(port, line => OutputLine?.Invoke(line), ct);
-                            UpdateCompleted?.Invoke(true, "已自動啟動 ClamAV 離線常駐引擎。");
+                            await RunUpdateNowAsync(silentMode: true, ct);
+                        }
+                        else if (_orchestrator.Settings.Current.AutoStartClamdAfterUpdate &&
+                                 _orchestrator.ClamAv.IsInstalled &&
+                                 _orchestrator.ClamAv.HasVirusDatabase())
+                        {
+                            var host = _orchestrator.Settings.Current.ClamdHost;
+                            var port = _orchestrator.Settings.Current.ClamdPort;
+                            if (!await _orchestrator.ClamAv.PingClamdAsync(host, port, ct))
+                            {
+                                OutputLine?.Invoke("[常駐模式] 偵測到 ClamAV 病毒庫，自動啟動 clamd 常駐引擎...");
+                                await _orchestrator.ClamAv.StartClamdAsync(port, line => OutputLine?.Invoke(line), ct);
+                                UpdateCompleted?.Invoke(true, "已啟動 ClamAV 記憶體常駐引擎。");
+                            }
                         }
                     }
 
-                    // Check hourly whether the configured interval has elapsed
-                    await Task.Delay(TimeSpan.FromHours(1), ct);
+                    // 2. Idle Auto-Sleep: if user is in Low-RAM mode (AutoStartClamdAfterUpdate == false),
+                    // automatically stop managed clamd after ClamdIdleSleepMinutes of inactivity to free ~1 GB RAM!
+                    int sleepMins = _orchestrator.Settings.Current.ClamdIdleSleepMinutes;
+                    if (!_orchestrator.Settings.Current.AutoStartClamdAfterUpdate &&
+                        sleepMins > 0 &&
+                        _orchestrator.ClamAv.IsManagedClamdRunning &&
+                        (DateTime.UtcNow - _orchestrator.ClamAv.LastClamdActivityUtc).TotalMinutes >= sleepMins)
+                    {
+                        _orchestrator.ClamAv.StopManagedClamd();
+                        OutputLine?.Invoke($"[省記憶體休眠] clamd 已閒置超過 {sleepMins} 分鐘，自動停止並釋放約 1 GB 記憶體（下次需要時隨時喚醒）。");
+                        UpdateCompleted?.Invoke(true, "clamd 已自動休眠以釋放記憶體。");
+                    }
+
+                    await Task.Delay(TimeSpan.FromSeconds(60), ct);
                 }
             }
             catch (OperationCanceledException)

@@ -760,7 +760,7 @@
                                 <TextBox x:Name="TxtUpdateIntervalHours" Width="50" Text="12" TextAlignment="Center" Padding="4,3" Margin="0,0,8,0"/>
                                 <TextBlock Text="小時" VerticalAlignment="Center" FontSize="13"/>
                             </WrapPanel>
-                            <CheckBox x:Name="OptAutoStartClamd" Content="病毒庫更新後自動熱重載或啟動 clamd 常駐引擎" Margin="0,0,0,10"/>
+                            <CheckBox x:Name="OptAutoStartClamd" Content="永遠保持 clamd 常駐記憶體（開啟約佔 1 GB RAM；取消勾選即為省記憶體模式，閒置 5 分鐘自動休眠）" Margin="0,0,0,10"/>
                             <CheckBox x:Name="OptStartWithWindows" Content="Windows 開機自動啟動並直接縮小至系統匣"/>
                         </StackPanel>
                     </Border>
