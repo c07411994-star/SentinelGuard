@@ -3,9 +3,12 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using SentinelGuard.Core.Engines.L3;
 using SentinelGuard.Core.Models;
@@ -17,14 +20,56 @@ public partial class MainWindow : Window
 {
     private const string StartupRunRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string StartupRunValueName = "SentinelGuard";
+    private const string DefaultGitHubRepo = "c07411994-star/SentinelGuard";
+    private static readonly Regex ValidGitHubRepoRegex = new(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.Compiled);
+
+    private enum ToastTone { Info, Success, Warning, Error }
+
+    // Cached frozen brushes for zero-allocation status updates
+    private static readonly SolidColorBrush ShieldSafeBg = FrozenBrushes.Create("#102C28");
+    private static readonly SolidColorBrush ShieldSafeBd = FrozenBrushes.Create("#1F5C52");
+    private static readonly SolidColorBrush ShieldSafeFg = FrozenBrushes.Create("#34D399");
+    private static readonly SolidColorBrush ShieldWarnBg = FrozenBrushes.Create("#2B2110");
+    private static readonly SolidColorBrush ShieldWarnBd = FrozenBrushes.Create("#785315");
+    private static readonly SolidColorBrush ShieldWarnFg = FrozenBrushes.Create("#FBBF24");
+
+    private static readonly SolidColorBrush BadgeOkBg = FrozenBrushes.Create("#0F2D25");
+    private static readonly SolidColorBrush BadgeOkBd = FrozenBrushes.Create("#1F6652");
+    private static readonly SolidColorBrush BadgeOkFg = FrozenBrushes.Create("#6EE7B7");
+    private static readonly SolidColorBrush BadgeErrBg = FrozenBrushes.Create("#381518");
+    private static readonly SolidColorBrush BadgeErrBd = FrozenBrushes.Create("#8B2930");
+    private static readonly SolidColorBrush BadgeErrFg = FrozenBrushes.Create("#FCA5A5");
+    private static readonly SolidColorBrush BadgeWarnBg = FrozenBrushes.Create("#2B2110");
+    private static readonly SolidColorBrush BadgeWarnBd = FrozenBrushes.Create("#785315");
+    private static readonly SolidColorBrush BadgeWarnFg = FrozenBrushes.Create("#FDE047");
+
+    private static readonly SolidColorBrush ToastInfoDot = FrozenBrushes.Create("#2DD4BF");
+    private static readonly SolidColorBrush ToastInfoBd = FrozenBrushes.Create("#1E4A4C");
+    private static readonly SolidColorBrush ToastOkDot = FrozenBrushes.Create("#34D399");
+    private static readonly SolidColorBrush ToastOkBd = FrozenBrushes.Create("#1F6652");
+    private static readonly SolidColorBrush ToastWarnDot = FrozenBrushes.Create("#FBBF24");
+    private static readonly SolidColorBrush ToastWarnBd = FrozenBrushes.Create("#785315");
+    private static readonly SolidColorBrush ToastErrDot = FrozenBrushes.Create("#F87171");
+    private static readonly SolidColorBrush ToastErrBd = FrozenBrushes.Create("#8B2930");
 
     private readonly ScanOrchestrator _orchestrator;
     private readonly TrayIconManager _trayIcon;
+    private readonly CancellationTokenSource _lifecycleCts = new();
+    private readonly DispatcherTimer _toastTimer;
+
     private CancellationTokenSource? _scanCts;
+    private long _scanGeneration;
+    private bool _isScanRunning;
     private AppUpdateCheckResult? _latestAppRelease;
     private bool _isExitingApplication;
     private bool _hasShownTrayHint;
     private bool _suppressToggleEvents;
+
+    // Stored event handlers for clean unsubscription on shutdown
+    private readonly Action<string> _realtimeLogHandler;
+    private readonly Action<string> _behaviorStatusHandler;
+    private readonly Action<string> _networkLogHandler;
+    private readonly Action<string> _autoUpdateOutputHandler;
 
     private readonly List<FileScanReport> _allScanReports = [];
     private readonly ObservableCollection<FileScanReport> _visibleScanReports = [];
@@ -39,19 +84,20 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
+        _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4.2) };
+        _toastTimer.Tick += (_, _) =>
+        {
+            _toastTimer.Stop();
+            ToastBanner.Visibility = Visibility.Collapsed;
+        };
+
         _orchestrator = new ScanOrchestrator();
         _trayIcon = new TrayIconManager();
-        _trayIcon.ShowWindowRequested += () => Dispatch(RestoreFromTray);
-        _trayIcon.QuickScanRequested += () => Dispatch(() =>
-        {
-            RestoreFromTray();
-            NavScanHub.IsChecked = true;
-            SubTabScanner.IsChecked = true;
-            _ = RunQuickScanUiAsync();
-        });
-        _trayIcon.UpdateDbRequested += () => Dispatch(() => _ = TriggerBackgroundDbUpdateAsync(showToast: true));
-        _trayIcon.ToggleRealtimeRequested += () => Dispatch(() => ToggleRealtimeProtection());
-        _trayIcon.ExitApplicationRequested += () => Dispatch(ExitApplicationCompletely);
+        _trayIcon.ShowWindowRequested += OnTrayShowWindowRequested;
+        _trayIcon.QuickScanRequested += OnTrayQuickScanRequested;
+        _trayIcon.UpdateDbRequested += OnTrayUpdateDbRequested;
+        _trayIcon.ToggleRealtimeRequested += OnTrayToggleRealtimeRequested;
+        _trayIcon.ExitApplicationRequested += OnTrayExitRequested;
 
         ScanResultsGrid.ItemsSource = _visibleScanReports;
         RealtimeEventsGrid.ItemsSource = _realtimeEvents;
@@ -61,18 +107,42 @@ public partial class MainWindow : Window
         QuarantineGrid.ItemsSource = _quarantineRecords;
         DashboardActivityList.ItemsSource = _activityFeed;
 
+        _realtimeLogHandler = msg => Dispatch(() => LogActivity(msg));
+        _behaviorStatusHandler = mode => Dispatch(() => BehaviorModeText.Text = $"目前模式：{mode}");
+        _networkLogHandler = msg => Dispatch(() => LogActivity(msg));
+        _autoUpdateOutputHandler = line => Dispatch(() => AppendEngineLog(line));
+
         _orchestrator.RealtimeMonitor.FileScanned += OnRealtimeFileScanned;
-        _orchestrator.RealtimeMonitor.LogMessage += msg => Dispatch(() => LogActivity(msg));
+        _orchestrator.RealtimeMonitor.LogMessage += _realtimeLogHandler;
         _orchestrator.BehaviorMonitor.AlertRaised += OnBehaviorAlertRaised;
-        _orchestrator.BehaviorMonitor.StatusChanged += mode => Dispatch(() => BehaviorModeText.Text = $"目前模式：{mode}");
+        _orchestrator.BehaviorMonitor.StatusChanged += _behaviorStatusHandler;
         _orchestrator.NetworkMonitor.ConnectionsUpdated += OnOutboundConnectionsUpdated;
         _orchestrator.NetworkMonitor.NetworkAlertRaised += OnBehaviorAlertRaised;
-        _orchestrator.NetworkMonitor.LogMessage += msg => Dispatch(() => LogActivity(msg));
-        _orchestrator.AutoUpdater.OutputLine += line => Dispatch(() => AppendEngineLog(line));
+        _orchestrator.NetworkMonitor.LogMessage += _networkLogHandler;
+        _orchestrator.AutoUpdater.OutputLine += _autoUpdateOutputHandler;
         _orchestrator.AutoUpdater.UpdateCompleted += OnAutoUpdateCompleted;
 
         Loaded += MainWindow_Loaded;
     }
+
+    private void OnTrayShowWindowRequested() => Dispatch(RestoreFromTray);
+
+    private void OnTrayQuickScanRequested() => Dispatch(() =>
+    {
+        RestoreFromTray();
+        NavScanHub.IsChecked = true;
+        SubTabScanner.IsChecked = true;
+        if (_isScanRunning)
+        {
+            ShowToast("掃描已在進行中。", ToastTone.Info);
+            return;
+        }
+        _ = RunQuickScanUiAsync();
+    });
+
+    private void OnTrayUpdateDbRequested() => Dispatch(() => _ = TriggerBackgroundDbUpdateAsync(showToast: true));
+    private void OnTrayToggleRealtimeRequested() => Dispatch(ToggleRealtimeProtection);
+    private void OnTrayExitRequested() => Dispatch(ExitApplicationCompletely);
 
     protected override void OnSourceInitialized(EventArgs e)
     {
@@ -111,7 +181,7 @@ public partial class MainWindow : Window
 
         if (_orchestrator.Settings.Current.AutoCheckAppUpdatesOnStartup)
         {
-            _ = CheckAppUpdateSilentlyAsync();
+            _ = CheckAppUpdateSilentlyAsync(_lifecycleCts.Token);
         }
 
         if (App.StartMinimizedToTray)
@@ -129,9 +199,102 @@ public partial class MainWindow : Window
             return;
         }
 
-        _scanCts?.Cancel();
+        _isExitingApplication = true;
+        _toastTimer.Stop();
+
+        try { _lifecycleCts.Cancel(); } catch { }
+        try { _scanCts?.Cancel(); } catch { }
+
+        // Unsubscribe all background callbacks before disposing services to avoid shutdown races
+        _trayIcon.ShowWindowRequested -= OnTrayShowWindowRequested;
+        _trayIcon.QuickScanRequested -= OnTrayQuickScanRequested;
+        _trayIcon.UpdateDbRequested -= OnTrayUpdateDbRequested;
+        _trayIcon.ToggleRealtimeRequested -= OnTrayToggleRealtimeRequested;
+        _trayIcon.ExitApplicationRequested -= OnTrayExitRequested;
+
+        _orchestrator.RealtimeMonitor.FileScanned -= OnRealtimeFileScanned;
+        _orchestrator.RealtimeMonitor.LogMessage -= _realtimeLogHandler;
+        _orchestrator.BehaviorMonitor.AlertRaised -= OnBehaviorAlertRaised;
+        _orchestrator.BehaviorMonitor.StatusChanged -= _behaviorStatusHandler;
+        _orchestrator.NetworkMonitor.ConnectionsUpdated -= OnOutboundConnectionsUpdated;
+        _orchestrator.NetworkMonitor.NetworkAlertRaised -= OnBehaviorAlertRaised;
+        _orchestrator.NetworkMonitor.LogMessage -= _networkLogHandler;
+        _orchestrator.AutoUpdater.OutputLine -= _autoUpdateOutputHandler;
+        _orchestrator.AutoUpdater.UpdateCompleted -= OnAutoUpdateCompleted;
+
         _trayIcon.Dispose();
         _orchestrator.Dispose();
+        _scanCts?.Dispose();
+        _lifecycleCts.Dispose();
+    }
+
+    // ==================== KEYBOARD SHORTCUTS & TOAST ====================
+
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            switch (e.Key)
+            {
+                case Key.D1:
+                case Key.NumPad1:
+                    NavHome.IsChecked = true;
+                    e.Handled = true;
+                    return;
+                case Key.D2:
+                case Key.NumPad2:
+                    NavScanHub.IsChecked = true;
+                    e.Handled = true;
+                    return;
+                case Key.D3:
+                case Key.NumPad3:
+                    NavProtectHub.IsChecked = true;
+                    e.Handled = true;
+                    return;
+                case Key.D4:
+                case Key.NumPad4:
+                    NavSettings.IsChecked = true;
+                    e.Handled = true;
+                    return;
+            }
+        }
+        else if (e.Key == Key.Escape)
+        {
+            if (ToastBanner.Visibility == Visibility.Visible)
+            {
+                _toastTimer.Stop();
+                ToastBanner.Visibility = Visibility.Collapsed;
+                e.Handled = true;
+            }
+            else if (ViewScanHub.Visibility == Visibility.Visible && EvidenceDrawer.Visibility == Visibility.Visible)
+            {
+                ScanResultsGrid.SelectedItem = null;
+                EvidenceDrawer.Visibility = Visibility.Collapsed;
+                e.Handled = true;
+            }
+        }
+    }
+
+    private void ShowToast(string message, ToastTone tone = ToastTone.Info)
+    {
+        if (_isExitingApplication) return;
+        _toastTimer.Stop();
+        ToastMessageText.Text = message;
+        (ToastAccentDot.Fill, ToastBanner.BorderBrush) = tone switch
+        {
+            ToastTone.Success => (ToastOkDot, ToastOkBd),
+            ToastTone.Warning => (ToastWarnDot, ToastWarnBd),
+            ToastTone.Error => (ToastErrDot, ToastErrBd),
+            _ => (ToastInfoDot, ToastInfoBd)
+        };
+        ToastBanner.Visibility = Visibility.Visible;
+        _toastTimer.Start();
+    }
+
+    private void BtnDismissToast_Click(object sender, RoutedEventArgs e)
+    {
+        _toastTimer.Stop();
+        ToastBanner.Visibility = Visibility.Collapsed;
     }
 
     // ==================== SYSTEM TRAY & MEMORY TRIM ====================
@@ -233,14 +396,32 @@ public partial class MainWindow : Window
     {
         bool open = DashboardActivityList.Visibility != Visibility.Visible;
         DashboardActivityList.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        BtnToggleActivityDrawer.Content = open ? "收合紀錄 ▴" : "展開紀錄 ▾";
+        BtnClearActivityFeed.Visibility = open && _activityFeed.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        TxtToggleActivityLabel.Text = open ? "收合紀錄" : "展開紀錄";
+        ActivityChevronRotate.Angle = open ? 180 : 0;
+    }
+
+    private void BtnClearActivityFeed_Click(object sender, RoutedEventArgs e)
+    {
+        _activityFeed.Clear();
+        HomeLatestActivityText.Text = "活動紀錄已清除。";
+        BtnClearActivityFeed.Visibility = Visibility.Collapsed;
     }
 
     // ==================== HOME & HEALTH STATUS ====================
 
     private async Task RefreshHealthStatusAsync()
     {
-        var status = await _orchestrator.GetHealthStatusAsync();
+        if (_isExitingApplication) return;
+        EngineHealthStatus status;
+        try
+        {
+            status = await _orchestrator.GetHealthStatusAsync();
+        }
+        catch
+        {
+            return;
+        }
 
         Dispatch(() =>
         {
@@ -261,6 +442,10 @@ public partial class MainWindow : Window
                 ? $"監測 {status.ActiveOutboundConnections} 條對外連線 · {status.SigmaRuleCount} 條行為規則"
                 : "已暫停，可隨時點開關恢復監測";
             BehaviorModeText.Text = $"目前模式：{_orchestrator.BehaviorMonitor.ActiveMode}";
+            if (status.SigmaRuleCount > 0)
+            {
+                BehaviorEmptySubtitle.Text = $"背景已載入 {status.SigmaRuleCount} 條 MITRE ATT&CK 行為規則，發現異常啟動鏈或勒索特徵時會即時在此顯示。";
+            }
 
             // Card 3: Offline Engines & Database
             BtnHomeWakeClamd.Visibility = (status.ClamAvAvailable && status.ClamDatabasePresent && !status.ClamdRunning)
@@ -289,9 +474,9 @@ public partial class MainWindow : Window
 
             // Hero Status
             bool protectedNow = status.RealtimeMonitorActive || netOrBeh;
-            HomeShieldHalo.Background = protectedNow ? BrushHex("#102C28") : BrushHex("#2B2110");
-            HomeShieldHalo.BorderBrush = protectedNow ? BrushHex("#1F5C52") : BrushHex("#785315");
-            HomeShieldVector.Stroke = protectedNow ? BrushHex("#34D399") : BrushHex("#FBBF24");
+            HomeShieldHalo.Background = protectedNow ? ShieldSafeBg : ShieldWarnBg;
+            HomeShieldHalo.BorderBrush = protectedNow ? ShieldSafeBd : ShieldWarnBd;
+            HomeShieldVector.Stroke = protectedNow ? ShieldSafeFg : ShieldWarnFg;
             HomeHeroTitle.Text = protectedNow ? "您的電腦受到保護" : "部分背景防護已暫停";
             HomeHeroSubtitle.Text = protectedNow
                 ? (status.CacheEntryCount > 0
@@ -300,16 +485,21 @@ public partial class MainWindow : Window
                 : "背景監控目前未啟用，您仍可隨時手動執行快速或資料夾掃描。";
 
             // Settings ClamAV Status
-            var lastUpdateStr = _orchestrator.Settings.Current.LastClamDbUpdateUtc is DateTime lastUtc
-                ? lastUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
-                : "隨附離線庫";
-            SettingsClamShortInfo.Text = $"每 {_orchestrator.Settings.Current.AutoUpdateIntervalHours} 小時自動檢查更新（上次：{lastUpdateStr}）。";
+            UpdateClamShortInfoText();
             ClamStatusInfo.Text = status.ClamAvAvailable
                 ? $"路徑：{status.ClamAvDirectory} | 病毒庫：{(status.ClamDatabasePresent ? "已就緒" : "未下載")} | clamd：{(status.ClamdRunning ? "常駐中" : "省電休眠中")}"
                 : "未偵測到 ClamAV。";
 
             _trayIcon.UpdateStatus(status.RealtimeMonitorActive, status.ClamdRunning);
         });
+    }
+
+    private void UpdateClamShortInfoText()
+    {
+        var lastUpdateStr = _orchestrator.Settings.Current.LastClamDbUpdateUtc is DateTime lastUtc
+            ? lastUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+            : "隨附離線庫";
+        SettingsClamShortInfo.Text = $"每 {_orchestrator.Settings.Current.AutoUpdateIntervalHours} 小時自動檢查更新（上次：{lastUpdateStr}）。";
     }
 
     private void SyncProtectionToggles()
@@ -349,11 +539,13 @@ public partial class MainWindow : Window
         {
             _orchestrator.RealtimeMonitor.Stop();
             _orchestrator.Settings.Current.RealtimeProtectionEnabled = false;
+            ShowToast("已暫停即時檔案防護。", ToastTone.Warning);
         }
         else
         {
             _orchestrator.RealtimeMonitor.Start();
             _orchestrator.Settings.Current.RealtimeProtectionEnabled = true;
+            ShowToast("已開啟即時檔案防護。", ToastTone.Success);
         }
         _orchestrator.Settings.Save();
         await RefreshHealthStatusAsync();
@@ -367,11 +559,13 @@ public partial class MainWindow : Window
         {
             _orchestrator.NetworkMonitor.Start();
             _orchestrator.BehaviorMonitor.Start();
+            ShowToast("已開啟網路與行為防護。", ToastTone.Success);
         }
         else
         {
             _orchestrator.NetworkMonitor.Stop();
             _orchestrator.BehaviorMonitor.Stop();
+            ShowToast("已暫停網路與行為防護。", ToastTone.Warning);
         }
         await RefreshHealthStatusAsync();
     }
@@ -379,21 +573,39 @@ public partial class MainWindow : Window
     private async void ToggleNetworkPage_Click(object sender, RoutedEventArgs e)
     {
         if (_suppressToggleEvents) return;
-        if (ToggleNetworkPage.IsChecked == true) _orchestrator.NetworkMonitor.Start();
-        else _orchestrator.NetworkMonitor.Stop();
+        if (ToggleNetworkPage.IsChecked == true)
+        {
+            _orchestrator.NetworkMonitor.Start();
+            ShowToast("已開啟網路對外連線監控。", ToastTone.Success);
+        }
+        else
+        {
+            _orchestrator.NetworkMonitor.Stop();
+            ShowToast("已暫停網路對外連線監控。", ToastTone.Warning);
+        }
+        OnOutboundConnectionsUpdated(_orchestrator.NetworkMonitor.LatestConnections);
         await RefreshHealthStatusAsync();
     }
 
     private async void ToggleBehaviorPage_Click(object sender, RoutedEventArgs e)
     {
         if (_suppressToggleEvents) return;
-        if (ToggleBehaviorPage.IsChecked == true) _orchestrator.BehaviorMonitor.Start();
-        else _orchestrator.BehaviorMonitor.Stop();
+        if (ToggleBehaviorPage.IsChecked == true)
+        {
+            _orchestrator.BehaviorMonitor.Start();
+            ShowToast("已開啟異常行為監控。", ToastTone.Success);
+        }
+        else
+        {
+            _orchestrator.BehaviorMonitor.Stop();
+            ShowToast("已暫停異常行為監控。", ToastTone.Warning);
+        }
         await RefreshHealthStatusAsync();
     }
 
     private async void BtnQuickScanFromDash_Click(object sender, RoutedEventArgs e)
     {
+        if (_isScanRunning) return;
         NavScanHub.IsChecked = true;
         SubTabScanner.IsChecked = true;
         await RunQuickScanUiAsync();
@@ -401,6 +613,7 @@ public partial class MainWindow : Window
 
     private async void BtnFolderScanFromDash_Click(object sender, RoutedEventArgs e)
     {
+        if (_isScanRunning) return;
         var dlg = new OpenFolderDialog { Title = "選擇要掃描的資料夾" };
         if (dlg.ShowDialog() == true)
         {
@@ -412,6 +625,7 @@ public partial class MainWindow : Window
 
     private async void BtnRunSelfTest_Click(object sender, RoutedEventArgs e)
     {
+        if (_isScanRunning) return;
         try
         {
             var testDir = Path.Combine(Path.GetTempPath(), "SentinelGuard_SelfTest");
@@ -424,19 +638,25 @@ public partial class MainWindow : Window
 
             var simulatedAlerts = _orchestrator.BehaviorMonitor.TriggerSimulatedAlert();
             LogActivity($"安全自測完成（行為規則命中 {simulatedAlerts.Count} 條）。");
+            ShowToast($"安全自測完成，行為規則命中 {simulatedAlerts.Count} 條。", ToastTone.Success);
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"安全自測失敗：{ex.Message}", "SentinelGuard", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowToast($"安全自測失敗：{ex.Message}", ToastTone.Warning);
         }
     }
 
     // ==================== SCANNER ====================
 
-    private async void BtnQuickScan_Click(object sender, RoutedEventArgs e) => await RunQuickScanUiAsync();
+    private async void BtnQuickScan_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isScanRunning) return;
+        await RunQuickScanUiAsync();
+    }
 
     private async void BtnFolderScan_Click(object sender, RoutedEventArgs e)
     {
+        if (_isScanRunning) return;
         var dlg = new OpenFolderDialog { Title = "選擇要掃描的資料夾" };
         if (dlg.ShowDialog() == true)
         {
@@ -446,6 +666,7 @@ public partial class MainWindow : Window
 
     private async void BtnSingleFileScan_Click(object sender, RoutedEventArgs e)
     {
+        if (_isScanRunning) return;
         var dlg = new OpenFileDialog { Title = "選擇要執行深度多引擎掃描的檔案" };
         if (dlg.ShowDialog() == true)
         {
@@ -455,7 +676,9 @@ public partial class MainWindow : Window
 
     private void BtnCancelScan_Click(object sender, RoutedEventArgs e)
     {
-        _scanCts?.Cancel();
+        BtnCancelScan.IsEnabled = false;
+        BtnCancelScan.Content = "中止中...";
+        try { _scanCts?.Cancel(); } catch { }
         ScanStatusText.Text = "正在中止掃描...";
     }
 
@@ -473,15 +696,26 @@ public partial class MainWindow : Window
         string title,
         Func<Action<ScanProgressInfo>, Action<FileScanReport>, CancellationToken, Task<List<FileScanReport>>> scanFunc)
     {
-        _scanCts?.Cancel();
-        _scanCts = new CancellationTokenSource();
-        var ct = _scanCts.Token;
+        if (_isScanRunning) return;
 
+        long myGen = ++_scanGeneration;
+        var previousCts = _scanCts;
+        var localCts = new CancellationTokenSource();
+        _scanCts = localCts;
+        if (previousCts is not null)
+        {
+            try { previousCts.Cancel(); } catch { }
+            previousCts.Dispose();
+        }
+        var ct = localCts.Token;
+
+        _isScanRunning = true;
         SetScanBusy(true);
         _allScanReports.Clear();
         _visibleScanReports.Clear();
-        EvidenceDrawer.Visibility = Visibility.Collapsed;
+        ResetEvidenceDrawer();
         ScannerEmptyState.Visibility = Visibility.Collapsed;
+        ScannerFilteredEmptyState.Visibility = Visibility.Collapsed;
         ScanResultsGrid.Visibility = Visibility.Visible;
         ScanProgressArea.Visibility = Visibility.Visible;
         ScanProgressBar.Value = 0;
@@ -494,14 +728,21 @@ public partial class MainWindow : Window
             var reports = await scanFunc(
                 p => Dispatch(() =>
                 {
+                    if (localCts.IsCancellationRequested || myGen != _scanGeneration) return;
                     ScanProgressBar.Value = p.Percent;
                     ScanStatusText.Text = p.TotalFiles == 0
                         ? p.CurrentFile
                         : $"掃描中：{Path.GetFileName(p.CurrentFile)}";
                     ScanStatsText.Text = $"已掃描 {p.ScannedFiles}/{p.TotalFiles} · 快取 {p.CacheHits} · 可疑 {p.ThreatsFound}";
                 }),
-                threat => Dispatch(() => LogActivity($"[偵測警告] {threat.FileName}（分數 {threat.RiskScore}）")),
+                threat => Dispatch(() =>
+                {
+                    if (localCts.IsCancellationRequested || myGen != _scanGeneration) return;
+                    LogActivity($"[偵測警告] {threat.FileName}（分數 {threat.RiskScore}）");
+                }),
                 ct);
+
+            if (myGen != _scanGeneration) return;
 
             _allScanReports.AddRange(reports);
             ApplyScanFilter();
@@ -522,18 +763,30 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
+            if (myGen != _scanGeneration) return;
             ScanStatusText.Text = "掃描已取消。";
             LogActivity("掃描已手動取消。");
+            if (_allScanReports.Count == 0)
+            {
+                ScanResultsGrid.Visibility = Visibility.Collapsed;
+                ScannerEmptyState.Visibility = Visibility.Visible;
+            }
         }
         catch (Exception ex)
         {
+            if (myGen != _scanGeneration) return;
             ScanStatusText.Text = $"掃描失敗：{ex.Message}";
+            ShowToast($"掃描失敗：{ex.Message}", ToastTone.Error);
         }
         finally
         {
-            SetScanBusy(false);
-            await RefreshHealthStatusAsync();
-            TrimProcessMemory();
+            if (myGen == _scanGeneration)
+            {
+                _isScanRunning = false;
+                SetScanBusy(false);
+                await RefreshHealthStatusAsync();
+                TrimProcessMemory();
+            }
         }
     }
 
@@ -542,13 +795,29 @@ public partial class MainWindow : Window
         BtnQuickScan.IsEnabled = !busy;
         BtnFolderScan.IsEnabled = !busy;
         BtnSingleFileScan.IsEnabled = !busy;
+        BtnDashQuickScan.IsEnabled = !busy;
+        BtnDashFolderScan.IsEnabled = !busy;
+        BtnDashSelfTest.IsEnabled = !busy;
+
+        BtnCancelScan.Content = "停止";
+        BtnCancelScan.IsEnabled = busy;
         BtnCancelScan.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void ChkOnlyThreats_Changed(object sender, RoutedEventArgs e) => ApplyScanFilter();
+    private void ChkOnlyThreats_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        ApplyScanFilter();
+    }
+
+    private void BtnShowAllScanResults_Click(object sender, RoutedEventArgs e)
+    {
+        ChkOnlyThreats.IsChecked = false;
+    }
 
     private void ApplyScanFilter()
     {
+        var previousSelected = ScanResultsGrid.SelectedItem as FileScanReport;
         _visibleScanReports.Clear();
         bool onlyThreats = ChkOnlyThreats.IsChecked == true;
         foreach (var r in _allScanReports)
@@ -558,6 +827,50 @@ public partial class MainWindow : Window
                 _visibleScanReports.Add(r);
             }
         }
+
+        if (_allScanReports.Count == 0)
+        {
+            ScannerEmptyState.Visibility = _isScanRunning ? Visibility.Collapsed : Visibility.Visible;
+            ScannerFilteredEmptyState.Visibility = Visibility.Collapsed;
+            ScanResultsGrid.Visibility = _isScanRunning ? Visibility.Visible : Visibility.Collapsed;
+            ResetEvidenceDrawer();
+            return;
+        }
+
+        if (_visibleScanReports.Count == 0 && onlyThreats)
+        {
+            ScannerEmptyState.Visibility = Visibility.Collapsed;
+            ScannerFilteredEmptyDesc.Text = $"本次共檢查 {_allScanReports.Count:N0} 個檔案，未偵測到任何可疑項目。";
+            ScannerFilteredEmptyState.Visibility = Visibility.Visible;
+            ScanResultsGrid.Visibility = Visibility.Collapsed;
+            ResetEvidenceDrawer();
+            return;
+        }
+
+        ScannerEmptyState.Visibility = Visibility.Collapsed;
+        ScannerFilteredEmptyState.Visibility = Visibility.Collapsed;
+        ScanResultsGrid.Visibility = Visibility.Visible;
+
+        if (previousSelected is not null && _visibleScanReports.Contains(previousSelected))
+        {
+            ScanResultsGrid.SelectedItem = previousSelected;
+        }
+        else
+        {
+            ResetEvidenceDrawer();
+        }
+    }
+
+    private void ResetEvidenceDrawer()
+    {
+        EvidenceDrawer.Visibility = Visibility.Collapsed;
+        EvidenceTitle.Text = string.Empty;
+        EvidenceMeta.Text = string.Empty;
+        EvidenceMeta.ToolTip = null;
+        EvidenceGrid.ItemsSource = null;
+        BtnQuarantineSelected.IsEnabled = false;
+        BtnExcludeSelected.IsEnabled = false;
+        BtnOpenFileLocation.IsEnabled = false;
     }
 
     private void ScanResultsGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -565,26 +878,42 @@ public partial class MainWindow : Window
         if (ScanResultsGrid.SelectedItem is FileScanReport report)
         {
             EvidenceDrawer.Visibility = Visibility.Visible;
-            EvidenceTitle.Text = $"{report.FileName} — 風險分數 {report.RiskScore}/100（{report.ThreatLevelDisplay}）";
+            string quarTag = report.Quarantined ? " · 已隔離" : "";
+            EvidenceTitle.Text = $"{report.FileName} — 風險分數 {report.RiskScore}/100（{report.ThreatLevelDisplay}{quarTag}）";
             string sigText = report.IsSignatureValid ? $"有效簽章 ({report.SignerName})"
                 : report.IsSigned ? $"無效簽章 ({report.SignerName})" : "未簽署";
             string shaShort = string.IsNullOrEmpty(report.Sha256) ? "免雜湊快速通過" : report.Sha256[..Math.Min(20, report.Sha256.Length)] + "...";
             EvidenceMeta.Text = $"{report.FilePath}  |  熵值 {report.Entropy:F2}  |  {sigText}  |  SHA-256: {shaShort}";
+            EvidenceMeta.ToolTip = $"路徑：{report.FilePath}\n熵值：{report.Entropy:F2} | 簽章：{sigText}\nSHA-256：{(string.IsNullOrEmpty(report.Sha256) ? "未計算" : report.Sha256)}";
             EvidenceGrid.ItemsSource = report.Evidences;
 
-            BtnQuarantineSelected.IsEnabled = !report.Quarantined && File.Exists(report.FilePath);
+            bool exists = !report.Quarantined && File.Exists(report.FilePath);
+            BtnQuarantineSelected.IsEnabled = exists;
             BtnExcludeSelected.IsEnabled = true;
-            BtnOpenFileLocation.IsEnabled = File.Exists(report.FilePath);
+            BtnOpenFileLocation.IsEnabled = exists;
         }
+        else
+        {
+            ResetEvidenceDrawer();
+        }
+    }
+
+    private void BtnCopyEvidenceMeta_Click(object sender, RoutedEventArgs e)
+    {
+        if (ScanResultsGrid.SelectedItem is not FileScanReport report) return;
+        string payload = string.IsNullOrEmpty(report.Sha256)
+            ? report.FilePath
+            : $"{report.FilePath}\nSHA-256: {report.Sha256}";
+        CopyTextSafely(payload, "已複製檔案路徑與 SHA-256 雜湊值。");
     }
 
     private void BtnCloseEvidence_Click(object sender, RoutedEventArgs e)
     {
         ScanResultsGrid.SelectedItem = null;
-        EvidenceDrawer.Visibility = Visibility.Collapsed;
+        ResetEvidenceDrawer();
     }
 
-    private void BtnQuarantineSelected_Click(object sender, RoutedEventArgs e)
+    private async void BtnQuarantineSelected_Click(object sender, RoutedEventArgs e)
     {
         if (ScanResultsGrid.SelectedItem is not FileScanReport report) return;
 
@@ -593,11 +922,35 @@ public partial class MainWindow : Window
             "確認隔離", MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (confirm != MessageBoxResult.Yes) return;
 
-        var (ok, msg, _) = _orchestrator.Quarantine.QuarantineFile(report);
-        MessageBox.Show(msg, "隔離結果", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Error);
-        LogActivity(msg);
-        RefreshQuarantineList();
-        BtnQuarantineSelected.IsEnabled = !ok;
+        BtnQuarantineSelected.IsEnabled = false;
+        BtnOpenFileLocation.IsEnabled = false;
+        try
+        {
+            var (ok, msg, _) = await Task.Run(() => _orchestrator.Quarantine.QuarantineFile(report));
+            LogActivity(msg);
+            if (ok)
+            {
+                report.Quarantined = true;
+                ScanResultsGrid.Items.Refresh();
+                EvidenceTitle.Text = $"{report.FileName} — 風險分數 {report.RiskScore}/100（{report.ThreatLevelDisplay} · 已隔離）";
+                RefreshQuarantineList();
+                ShowToast(msg, ToastTone.Success);
+            }
+            else
+            {
+                bool stillExists = File.Exists(report.FilePath);
+                BtnQuarantineSelected.IsEnabled = stillExists;
+                BtnOpenFileLocation.IsEnabled = stillExists;
+                ShowToast(msg, ToastTone.Error);
+            }
+        }
+        catch (Exception ex)
+        {
+            bool stillExists = File.Exists(report.FilePath);
+            BtnQuarantineSelected.IsEnabled = stillExists;
+            BtnOpenFileLocation.IsEnabled = stillExists;
+            ShowToast($"隔離失敗：{ex.Message}", ToastTone.Error);
+        }
     }
 
     private void BtnExcludeSelected_Click(object sender, RoutedEventArgs e)
@@ -609,14 +962,31 @@ public partial class MainWindow : Window
             _orchestrator.Settings.Save();
             LoadSettingsIntoUi();
             LogActivity($"已加入排除白名單：{report.FileName}");
-            MessageBox.Show("已加入排除白名單。", "SentinelGuard", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowToast($"已將「{report.FileName}」加入排除白名單。", ToastTone.Success);
+        }
+        else
+        {
+            ShowToast("此檔案已在排除白名單中。", ToastTone.Info);
         }
     }
 
     private void BtnOpenFileLocation_Click(object sender, RoutedEventArgs e)
     {
-        if (ScanResultsGrid.SelectedItem is not FileScanReport report || !File.Exists(report.FilePath)) return;
-        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{report.FilePath}\"") { UseShellExecute = true });
+        if (ScanResultsGrid.SelectedItem is not FileScanReport report) return;
+        if (!File.Exists(report.FilePath))
+        {
+            BtnOpenFileLocation.IsEnabled = false;
+            ShowToast("找不到該檔案，可能已被移動或隔離。", ToastTone.Warning);
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{report.FilePath}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"無法開啟檔案位置：{ex.Message}", ToastTone.Error);
+        }
     }
 
     // ==================== REALTIME FOLDER GUARD ====================
@@ -627,6 +997,9 @@ public partial class MainWindow : Window
         {
             _realtimeEvents.Insert(0, report);
             while (_realtimeEvents.Count > 150) _realtimeEvents.RemoveAt(_realtimeEvents.Count - 1);
+
+            RealtimeEmptyState.Visibility = Visibility.Collapsed;
+            RealtimeEventsGrid.Visibility = Visibility.Visible;
 
             if (report.ThreatLevel >= ThreatLevel.Medium)
             {
@@ -644,37 +1017,48 @@ public partial class MainWindow : Window
 
     private void ChkAutoQuarantine_Changed(object sender, RoutedEventArgs e)
     {
-        if (!IsLoaded) return;
+        if (!IsLoaded || _suppressToggleEvents) return;
         _orchestrator.Settings.Current.AutoQuarantineEnabled = ChkAutoQuarantine.IsChecked == true;
         _orchestrator.Settings.Save();
     }
 
     private void BtnSaveThreshold_Click(object sender, RoutedEventArgs e)
     {
-        if (int.TryParse(TxtAutoQuarantineThreshold.Text, out int val) && val is >= 30 and <= 100)
+        if (int.TryParse(TxtAutoQuarantineThreshold.Text.Trim(), out int val) && val is >= 30 and <= 100)
         {
             _orchestrator.Settings.Current.AutoQuarantineThreshold = val;
             _orchestrator.Settings.Save();
             LogActivity($"自動隔離門檻已更新為 {val} 分。");
+            ShowToast($"自動隔離門檻已更新為 {val} 分。", ToastTone.Success);
         }
         else
         {
-            MessageBox.Show("請輸入 30 至 100 之間的整數。", "SentinelGuard", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowToast("請輸入 30 至 100 之間的整數。", ToastTone.Warning);
         }
+    }
+
+    private void MonitoredFoldersList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        BtnRemoveMonitoredFolder.IsEnabled = MonitoredFoldersList.SelectedItem is string;
     }
 
     private async void BtnAddMonitoredFolder_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFolderDialog { Title = "選擇要加入即時防護的資料夾" };
-        if (dlg.ShowDialog() == true &&
-            !_orchestrator.Settings.Current.MonitoredFolders.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
+        if (dlg.ShowDialog() != true) return;
+
+        if (_orchestrator.Settings.Current.MonitoredFolders.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
         {
-            _orchestrator.Settings.Current.MonitoredFolders.Add(dlg.FolderName);
-            _orchestrator.Settings.Save();
-            LoadSettingsIntoUi();
-            if (_orchestrator.RealtimeMonitor.IsRunning) _orchestrator.RealtimeMonitor.Start();
-            await RefreshHealthStatusAsync();
+            ShowToast("此資料夾已在監控清單中。", ToastTone.Info);
+            return;
         }
+
+        _orchestrator.Settings.Current.MonitoredFolders.Add(dlg.FolderName);
+        _orchestrator.Settings.Save();
+        LoadSettingsIntoUi();
+        if (_orchestrator.RealtimeMonitor.IsRunning) _orchestrator.RealtimeMonitor.Start();
+        ShowToast($"已新增監控資料夾：{Path.GetFileName(dlg.FolderName)}", ToastTone.Success);
+        await RefreshHealthStatusAsync();
     }
 
     private async void BtnRemoveMonitoredFolder_Click(object sender, RoutedEventArgs e)
@@ -685,6 +1069,7 @@ public partial class MainWindow : Window
             _orchestrator.Settings.Save();
             LoadSettingsIntoUi();
             if (_orchestrator.RealtimeMonitor.IsRunning) _orchestrator.RealtimeMonitor.Start();
+            ShowToast($"已移除監控資料夾：{Path.GetFileName(folder)}", ToastTone.Info);
             await RefreshHealthStatusAsync();
         }
     }
@@ -713,14 +1098,13 @@ public partial class MainWindow : Window
     private void BtnSimulateBehaviorAlert_Click(object sender, RoutedEventArgs e)
     {
         var hits = _orchestrator.BehaviorMonitor.TriggerSimulatedAlert();
-        MessageBox.Show($"模擬事件驗證完成，命中 {hits.Count} 條行為規則。", "行為監控測試", MessageBoxButton.OK, MessageBoxImage.Information);
+        ShowToast($"模擬事件驗證完成，命中 {hits.Count} 條行為規則。", ToastTone.Success);
     }
 
     private void BtnCopySysmonInstall_Click(object sender, RoutedEventArgs e)
     {
-        const string cmd = "winget install --exact --id Microsoft.Sysinternals.Sysmon --accept-package-agreements && sysmon64 -accepteula -i";
-        Clipboard.SetText(cmd);
-        MessageBox.Show($"已複製 Sysmon 安裝指令至剪貼簿！\n請以系統管理員 PowerShell 執行：\n{cmd}", "Sysmon 核心升級", MessageBoxButton.OK, MessageBoxImage.Information);
+        const string cmd = "winget install --exact --id Microsoft.Sysinternals.Sysmon --accept-package-agreements; if ($?) { sysmon64 -accepteula -i }";
+        CopyTextSafely(cmd, "已複製 Sysmon 安裝指令（相容 PowerShell 5.1），請以管理員權限執行。");
     }
 
     private void BehaviorAlertsGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -735,38 +1119,63 @@ public partial class MainWindow : Window
         }
         else
         {
+            BehaviorSelectedInfo.Text = "點選上方告警以執行處置。";
             BtnSuspendProcess.IsEnabled = false;
             BtnResumeProcess.IsEnabled = false;
             BtnKillProcess.IsEnabled = false;
         }
     }
 
-    private void BtnSuspendProcess_Click(object sender, RoutedEventArgs e)
+    private async void BtnSuspendProcess_Click(object sender, RoutedEventArgs e)
     {
         if (BehaviorAlertsGrid.SelectedItem is not BehaviorAlert alert) return;
-        var (ok, msg) = ProcessActionService.SuspendProcess(alert.ProcessId);
-        if (ok) { alert.Status = "已凍結"; BehaviorAlertsGrid.Items.Refresh(); }
-        MessageBox.Show(msg, "行程處置", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
-        LogActivity(msg);
+        BtnSuspendProcess.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await Task.Run(() => ProcessActionService.SuspendProcess(alert.ProcessId));
+            if (ok) { alert.Status = "已凍結"; BehaviorAlertsGrid.Items.Refresh(); }
+            LogActivity(msg);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        finally
+        {
+            BtnSuspendProcess.IsEnabled = BehaviorAlertsGrid.SelectedItem is BehaviorAlert a && a.ProcessId > 4 && a.ProcessId != Environment.ProcessId;
+        }
     }
 
-    private void BtnResumeProcess_Click(object sender, RoutedEventArgs e)
+    private async void BtnResumeProcess_Click(object sender, RoutedEventArgs e)
     {
         if (BehaviorAlertsGrid.SelectedItem is not BehaviorAlert alert) return;
-        var (ok, msg) = ProcessActionService.ResumeProcess(alert.ProcessId);
-        if (ok) { alert.Status = "已恢復"; BehaviorAlertsGrid.Items.Refresh(); }
-        MessageBox.Show(msg, "行程處置", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
-        LogActivity(msg);
+        BtnResumeProcess.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await Task.Run(() => ProcessActionService.ResumeProcess(alert.ProcessId));
+            if (ok) { alert.Status = "已恢復"; BehaviorAlertsGrid.Items.Refresh(); }
+            LogActivity(msg);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        finally
+        {
+            BtnResumeProcess.IsEnabled = BehaviorAlertsGrid.SelectedItem is BehaviorAlert a && a.ProcessId > 4 && a.ProcessId != Environment.ProcessId;
+        }
     }
 
-    private void BtnKillProcess_Click(object sender, RoutedEventArgs e)
+    private async void BtnKillProcess_Click(object sender, RoutedEventArgs e)
     {
         if (BehaviorAlertsGrid.SelectedItem is not BehaviorAlert alert) return;
         if (MessageBox.Show($"確定要終止行程 {alert.ProcessName} (PID {alert.ProcessId})？", "確認終止", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
-        var (ok, msg) = ProcessActionService.TerminateProcess(alert.ProcessId);
-        if (ok) { alert.Status = "已終止"; BehaviorAlertsGrid.Items.Refresh(); }
-        MessageBox.Show(msg, "行程處置", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
-        LogActivity(msg);
+        BtnKillProcess.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await Task.Run(() => ProcessActionService.TerminateProcess(alert.ProcessId));
+            if (ok) { alert.Status = "已終止"; BehaviorAlertsGrid.Items.Refresh(); }
+            LogActivity(msg);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        finally
+        {
+            BtnKillProcess.IsEnabled = BehaviorAlertsGrid.SelectedItem is BehaviorAlert a && a.ProcessId > 4 && a.ProcessId != Environment.ProcessId;
+        }
     }
 
     // ==================== NETWORK OUTBOUND MONITOR & FIREWALL ====================
@@ -802,8 +1211,20 @@ public partial class MainWindow : Window
             }
             if (restored is not null) NetworkConnectionsGrid.SelectedItem = restored;
 
+            bool running = _orchestrator.NetworkMonitor.IsRunning;
+            bool hasConnections = _outboundConnections.Count > 0;
+            NetworkConnectionsGrid.Visibility = hasConnections ? Visibility.Visible : Visibility.Collapsed;
+            NetworkEmptyState.Visibility = hasConnections ? Visibility.Collapsed : Visibility.Visible;
+            if (!hasConnections)
+            {
+                NetworkEmptyTitle.Text = running ? "目前無活躍對外連線" : "對外連線監控已暫停";
+                NetworkEmptyDesc.Text = running
+                    ? "系統每 2.5 秒自動掃描對外 TCP 連線並即時比對惡意 C2 IP 名單。"
+                    : "點選右上角開關即可恢復即時追蹤對外連線。";
+            }
+
             int suspicious = connections.Count(c => c.ThreatLevel >= ThreatLevel.Medium);
-            NetworkStatusText.Text = _orchestrator.NetworkMonitor.IsRunning
+            NetworkStatusText.Text = running
                 ? $"監控中 — {connections.Count} 條對外連線（可疑 {suspicious} 條）· 惡意名單 {_orchestrator.NetworkMonitor.MaliciousIpCount:N0} 筆"
                 : "對外連線監控已暫停";
         });
@@ -812,18 +1233,29 @@ public partial class MainWindow : Window
     private async void BtnUpdateNetFeed_Click(object sender, RoutedEventArgs e)
     {
         BtnUpdateNetFeed.IsEnabled = false;
+        BtnUpdateNetFeed.Content = "更新中...";
         NetworkStatusText.Text = "正在同步 abuse.ch 與 Emerging Threats 惡意 IP 名單...";
-        var (ok, msg) = await _orchestrator.NetworkMonitor.UpdateThreatFeedAsync();
-        MessageBox.Show(msg, "惡意 IP 情報更新", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
-        BtnUpdateNetFeed.IsEnabled = true;
-        await RefreshHealthStatusAsync();
+        try
+        {
+            var (ok, msg) = await _orchestrator.NetworkMonitor.UpdateThreatFeedAsync();
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+            await RefreshHealthStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"更新惡意名單失敗：{ex.Message}", ToastTone.Error);
+        }
+        finally
+        {
+            BtnUpdateNetFeed.Content = "更新惡意名單";
+            BtnUpdateNetFeed.IsEnabled = true;
+        }
     }
 
     private void BtnSimulateC2_Click(object sender, RoutedEventArgs e)
     {
         var alert = _orchestrator.NetworkMonitor.TriggerSimulatedC2Alert();
-        MessageBox.Show($"模擬惡意 C2 連線偵測成功！\n\n目標：{alert.TargetObject}\n說明：{alert.Description}",
-            "網路威脅測試", MessageBoxButton.OK, MessageBoxImage.Information);
+        ShowToast($"模擬惡意 C2 偵測成功（目標 {alert.TargetObject}），已記至行為監控。", ToastTone.Info);
     }
 
     private void NetworkConnectionsGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -840,6 +1272,7 @@ public partial class MainWindow : Window
         }
         else
         {
+            NetworkSelectedInfo.Text = "點選上方連線檢視執行檔路徑與處置動作。";
             BtnBlockSelectedApp.IsEnabled = false;
             BtnBlockRemoteIp.IsEnabled = false;
             BtnNetSuspendProcess.IsEnabled = false;
@@ -847,51 +1280,115 @@ public partial class MainWindow : Window
         }
     }
 
-    private void BtnBlockSelectedApp_Click(object sender, RoutedEventArgs e)
+    private async void BtnBlockSelectedApp_Click(object sender, RoutedEventArgs e)
     {
         if (NetworkConnectionsGrid.SelectedItem is not OutboundConnectionInfo conn || string.IsNullOrWhiteSpace(conn.ProcessPath)) return;
         if (MessageBox.Show($"確定要在 Windows 防火牆禁止此程式聯網？\n\n{conn.ProcessPath}", "禁止程式聯網", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
 
-        var (ok, msg) = _orchestrator.NetworkMonitor.BlockProgramOutbound(conn.ProcessPath);
-        RefreshFirewallRulesList(expandIfAny: ok);
-        MessageBox.Show(msg, "防火牆規則", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        string targetPath = conn.ProcessPath;
+        BtnBlockSelectedApp.IsEnabled = false;
+        BtnBlockSelectedApp.Content = "套用中...";
+        try
+        {
+            var (ok, msg) = await Task.Run(() => _orchestrator.NetworkMonitor.BlockProgramOutbound(targetPath));
+            RefreshFirewallRulesList(expandIfAny: ok);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"建立防火牆規則失敗：{ex.Message}", ToastTone.Error);
+        }
+        finally
+        {
+            BtnBlockSelectedApp.Content = "禁止此程式聯網";
+            BtnBlockSelectedApp.IsEnabled = NetworkConnectionsGrid.SelectedItem is OutboundConnectionInfo c &&
+                !string.IsNullOrWhiteSpace(c.ProcessPath) && File.Exists(c.ProcessPath);
+        }
     }
 
-    private void BtnBrowseBlockApp_Click(object sender, RoutedEventArgs e)
+    private async void BtnBrowseBlockApp_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog { Title = "選擇要禁止對外聯網的執行檔 (.exe)", Filter = "Windows 執行檔 (*.exe)|*.exe|所有檔案 (*.*)|*.*" };
         if (dlg.ShowDialog() != true) return;
 
-        var (ok, msg) = _orchestrator.NetworkMonitor.BlockProgramOutbound(dlg.FileName);
-        RefreshFirewallRulesList(expandIfAny: ok);
-        MessageBox.Show(msg, "防火牆規則", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        BtnBrowseBlockApp.IsEnabled = false;
+        BtnBrowseBlockApp.Content = "套用中...";
+        try
+        {
+            var (ok, msg) = await Task.Run(() => _orchestrator.NetworkMonitor.BlockProgramOutbound(dlg.FileName));
+            RefreshFirewallRulesList(expandIfAny: ok);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"建立防火牆規則失敗：{ex.Message}", ToastTone.Error);
+        }
+        finally
+        {
+            BtnBrowseBlockApp.Content = "預選程式斷網";
+            BtnBrowseBlockApp.IsEnabled = true;
+        }
     }
 
-    private void BtnBlockRemoteIp_Click(object sender, RoutedEventArgs e)
+    private async void BtnBlockRemoteIp_Click(object sender, RoutedEventArgs e)
     {
         if (NetworkConnectionsGrid.SelectedItem is not OutboundConnectionInfo conn) return;
         if (MessageBox.Show($"確定要在 Windows 防火牆封鎖連往 {conn.RemoteAddress} 的所有出站連線？", "封鎖遠端 IP", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
 
-        var (ok, msg) = _orchestrator.NetworkMonitor.BlockRemoteIp(conn.RemoteAddress);
-        RefreshFirewallRulesList(expandIfAny: ok);
-        MessageBox.Show(msg, "防火牆封鎖結果", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        string targetIp = conn.RemoteAddress;
+        BtnBlockRemoteIp.IsEnabled = false;
+        BtnBlockRemoteIp.Content = "封鎖中...";
+        try
+        {
+            var (ok, msg) = await Task.Run(() => _orchestrator.NetworkMonitor.BlockRemoteIp(targetIp));
+            RefreshFirewallRulesList(expandIfAny: ok);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"封鎖 IP 失敗：{ex.Message}", ToastTone.Error);
+        }
+        finally
+        {
+            BtnBlockRemoteIp.Content = "封鎖 IP";
+            BtnBlockRemoteIp.IsEnabled = NetworkConnectionsGrid.SelectedItem is OutboundConnectionInfo c &&
+                !string.IsNullOrWhiteSpace(c.RemoteAddress);
+        }
     }
 
-    private void BtnNetSuspendProcess_Click(object sender, RoutedEventArgs e)
+    private async void BtnNetSuspendProcess_Click(object sender, RoutedEventArgs e)
     {
         if (NetworkConnectionsGrid.SelectedItem is not OutboundConnectionInfo conn) return;
-        var (ok, msg) = ProcessActionService.SuspendProcess(conn.ProcessId);
-        LogActivity(msg);
-        MessageBox.Show(msg, "行程處置", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        BtnNetSuspendProcess.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await Task.Run(() => ProcessActionService.SuspendProcess(conn.ProcessId));
+            LogActivity(msg);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        finally
+        {
+            BtnNetSuspendProcess.IsEnabled = NetworkConnectionsGrid.SelectedItem is OutboundConnectionInfo c &&
+                c.ProcessId > 4 && c.ProcessId != Environment.ProcessId;
+        }
     }
 
-    private void BtnNetKillProcess_Click(object sender, RoutedEventArgs e)
+    private async void BtnNetKillProcess_Click(object sender, RoutedEventArgs e)
     {
         if (NetworkConnectionsGrid.SelectedItem is not OutboundConnectionInfo conn) return;
         if (MessageBox.Show($"確定要終止行程 {conn.ProcessName} (PID {conn.ProcessId})？", "確認終止", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
-        var (ok, msg) = ProcessActionService.TerminateProcess(conn.ProcessId);
-        LogActivity(msg);
-        MessageBox.Show(msg, "行程處置", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        BtnNetKillProcess.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await Task.Run(() => ProcessActionService.TerminateProcess(conn.ProcessId));
+            LogActivity(msg);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        finally
+        {
+            BtnNetKillProcess.IsEnabled = NetworkConnectionsGrid.SelectedItem is OutboundConnectionInfo c &&
+                c.ProcessId > 4 && c.ProcessId != Environment.ProcessId;
+        }
     }
 
     private void RefreshFirewallRulesList(bool expandIfAny = false)
@@ -901,8 +1398,12 @@ public partial class MainWindow : Window
         {
             _firewallRules.Add(rule);
         }
+        bool hasRules = _firewallRules.Count > 0;
         FirewallRulesExpander.Header = $"已建立的防火牆封鎖規則（{_firewallRules.Count} 條）";
-        if (expandIfAny && _firewallRules.Count > 0) FirewallRulesExpander.IsExpanded = true;
+        FirewallEmptyHint.Visibility = hasRules ? Visibility.Collapsed : Visibility.Visible;
+        FirewallRulesGrid.Visibility = hasRules ? Visibility.Visible : Visibility.Collapsed;
+        FirewallRulesActions.Visibility = hasRules ? Visibility.Visible : Visibility.Collapsed;
+        if (expandIfAny && hasRules) FirewallRulesExpander.IsExpanded = true;
         BtnUnblockRule.IsEnabled = FirewallRulesGrid.SelectedItem is FirewallRuleRecord;
     }
 
@@ -911,14 +1412,28 @@ public partial class MainWindow : Window
         BtnUnblockRule.IsEnabled = FirewallRulesGrid.SelectedItem is FirewallRuleRecord;
     }
 
-    private void BtnUnblockRule_Click(object sender, RoutedEventArgs e)
+    private async void BtnUnblockRule_Click(object sender, RoutedEventArgs e)
     {
         if (FirewallRulesGrid.SelectedItem is not FirewallRuleRecord rec) return;
         if (MessageBox.Show($"確定要解除封鎖，恢復正常聯網？\n\n{rec.Target}", "解除封鎖", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
 
-        var (ok, msg) = _orchestrator.NetworkMonitor.UnblockFirewallRule(rec.RuleName);
-        RefreshFirewallRulesList();
-        MessageBox.Show(msg, "解除封鎖", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        BtnUnblockRule.IsEnabled = false;
+        BtnUnblockRule.Content = "解除中...";
+        try
+        {
+            var (ok, msg) = await Task.Run(() => _orchestrator.NetworkMonitor.UnblockFirewallRule(rec.RuleName));
+            RefreshFirewallRulesList();
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"解除封鎖失敗：{ex.Message}", ToastTone.Error);
+        }
+        finally
+        {
+            BtnUnblockRule.Content = "一鍵解除封鎖";
+            BtnUnblockRule.IsEnabled = FirewallRulesGrid.SelectedItem is FirewallRuleRecord;
+        }
     }
 
     // ==================== QUARANTINE VAULT ====================
@@ -947,61 +1462,96 @@ public partial class MainWindow : Window
         BtnDeleteQuarantine.IsEnabled = has;
     }
 
-    private void BtnRestoreQuarantine_Click(object sender, RoutedEventArgs e)
+    private async void BtnRestoreQuarantine_Click(object sender, RoutedEventArgs e)
     {
         if (QuarantineGrid.SelectedItem is not QuarantineRecord rec) return;
-        var (ok, msg) = _orchestrator.Quarantine.RestoreFile(rec.Id);
-        MessageBox.Show(msg, "還原結果", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Error);
-        LogActivity(msg);
-        RefreshQuarantineList();
+        BtnRestoreQuarantine.IsEnabled = false;
+        BtnDeleteQuarantine.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await Task.Run(() => _orchestrator.Quarantine.RestoreFile(rec.Id));
+            LogActivity(msg);
+            RefreshQuarantineList();
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Error);
+        }
+        catch (Exception ex)
+        {
+            RefreshQuarantineList();
+            ShowToast($"還原失敗：{ex.Message}", ToastTone.Error);
+        }
     }
 
-    private void BtnDeleteQuarantine_Click(object sender, RoutedEventArgs e)
+    private async void BtnDeleteQuarantine_Click(object sender, RoutedEventArgs e)
     {
         if (QuarantineGrid.SelectedItem is not QuarantineRecord rec) return;
         if (MessageBox.Show($"確定要永久刪除「{rec.OriginalFileName}」？此動作無法復原。", "永久刪除", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
-        var (_, msg) = _orchestrator.Quarantine.DeletePermanently(rec.Id);
-        LogActivity(msg);
-        RefreshQuarantineList();
+        BtnRestoreQuarantine.IsEnabled = false;
+        BtnDeleteQuarantine.IsEnabled = false;
+        try
+        {
+            var (ok, msg) = await Task.Run(() => _orchestrator.Quarantine.DeletePermanently(rec.Id));
+            LogActivity(msg);
+            RefreshQuarantineList();
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+        }
+        catch (Exception ex)
+        {
+            RefreshQuarantineList();
+            ShowToast($"永久刪除失敗：{ex.Message}", ToastTone.Error);
+        }
     }
 
     // ==================== SETTINGS, ONLINE UPDATER & CLAMAV ====================
 
     private void LoadSettingsIntoUi()
     {
-        var s = _orchestrator.Settings.Current;
-        AppVersionText.Text = $"SentinelGuard v{AppUpdateService.GetCurrentVersionString()}";
-        TxtGitHubRepo.Text = string.IsNullOrWhiteSpace(s.GitHubUpdateRepo) ? "c07411994-star/SentinelGuard" : s.GitHubUpdateRepo;
-        OptAutoCheckAppUpdate.IsChecked = s.AutoCheckAppUpdatesOnStartup;
+        _suppressToggleEvents = true;
+        try
+        {
+            var s = _orchestrator.Settings.Current;
+            AppVersionText.Text = $"SentinelGuard v{AppUpdateService.GetCurrentVersionString()}";
+            TxtGitHubRepo.Text = string.IsNullOrWhiteSpace(s.GitHubUpdateRepo) ? DefaultGitHubRepo : s.GitHubUpdateRepo;
+            OptAutoCheckAppUpdate.IsChecked = s.AutoCheckAppUpdatesOnStartup;
 
-        OptMinimizeToTray.IsChecked = s.MinimizeToTrayOnClose;
-        OptAutoUpdateClam.IsChecked = s.AutoUpdateClamDbEnabled;
-        TxtUpdateIntervalHours.Text = s.AutoUpdateIntervalHours.ToString();
-        OptAutoStartClamd.IsChecked = s.AutoStartClamdAfterUpdate;
-        OptStartWithWindows.IsChecked = IsWindowsStartupEnabled();
+            OptMinimizeToTray.IsChecked = s.MinimizeToTrayOnClose;
+            OptAutoUpdateClam.IsChecked = s.AutoUpdateClamDbEnabled;
+            TxtUpdateIntervalHours.Text = s.AutoUpdateIntervalHours.ToString();
+            OptAutoStartClamd.IsChecked = s.AutoStartClamdAfterUpdate;
+            OptStartWithWindows.IsChecked = IsWindowsStartupEnabled();
 
-        OptHashCache.IsChecked = s.EnableHashCache;
-        OptLowCpuMode.IsChecked = s.LowCpuModeEnabled;
-        OptSkipMediaQuickScan.IsChecked = s.SkipMediaFilesInQuickScan;
-        OptTrustSigned.IsChecked = s.TrustValidSignedBinaries;
-        OptPeHeuristics.IsChecked = s.EnablePeHeuristics;
-        OptYaraX.IsChecked = s.EnableYaraX;
-        OptClamAv.IsChecked = s.EnableClamAv;
-        OptClamFallback.IsChecked = s.UseClamScanFallback;
-        OptCloudHash.IsChecked = s.EnableCloudHashLookup;
-        TxtVtApiKey.Text = s.VirusTotalApiKey;
-        ChkAutoQuarantine.IsChecked = s.AutoQuarantineEnabled;
-        TxtAutoQuarantineThreshold.Text = s.AutoQuarantineThreshold.ToString();
+            OptHashCache.IsChecked = s.EnableHashCache;
+            OptLowCpuMode.IsChecked = s.LowCpuModeEnabled;
+            OptSkipMediaQuickScan.IsChecked = s.SkipMediaFilesInQuickScan;
+            OptTrustSigned.IsChecked = s.TrustValidSignedBinaries;
+            OptPeHeuristics.IsChecked = s.EnablePeHeuristics;
+            OptYaraX.IsChecked = s.EnableYaraX;
+            OptClamAv.IsChecked = s.EnableClamAv;
+            OptClamFallback.IsChecked = s.UseClamScanFallback;
+            OptCloudHash.IsChecked = s.EnableCloudHashLookup;
+            TxtVtApiKey.Text = s.VirusTotalApiKey;
+            ChkAutoQuarantine.IsChecked = s.AutoQuarantineEnabled;
+            TxtAutoQuarantineThreshold.Text = s.AutoQuarantineThreshold.ToString();
 
-        MonitoredFoldersList.ItemsSource = null;
-        MonitoredFoldersList.ItemsSource = s.MonitoredFolders;
-        ExclusionsList.ItemsSource = null;
-        ExclusionsList.ItemsSource = s.ExcludedPaths;
+            MonitoredFoldersList.ItemsSource = null;
+            MonitoredFoldersList.ItemsSource = s.MonitoredFolders;
+            BtnRemoveMonitoredFolder.IsEnabled = false;
+
+            ExclusionsList.ItemsSource = null;
+            ExclusionsList.ItemsSource = s.ExcludedPaths;
+            BtnRemoveExclusion.IsEnabled = false;
+            ExclusionsCountText.Text = s.ExcludedPaths.Count > 0
+                ? $"已排除 {s.ExcludedPaths.Count} 個路徑（不會被即時防護或掃描檢查）。"
+                : "目前沒有排除路徑。";
+        }
+        finally
+        {
+            _suppressToggleEvents = false;
+        }
     }
 
     private void QuickSettingToggle_Click(object sender, RoutedEventArgs e)
     {
-        if (!IsLoaded) return;
+        if (!IsLoaded || _suppressToggleEvents) return;
         var s = _orchestrator.Settings.Current;
         s.MinimizeToTrayOnClose = OptMinimizeToTray.IsChecked == true;
         s.AutoUpdateClamDbEnabled = OptAutoUpdateClam.IsChecked == true;
@@ -1013,19 +1563,30 @@ public partial class MainWindow : Window
         }
         _orchestrator.Settings.Save();
         LogActivity("已即時儲存偏好設定。");
+        ShowToast("偏好設定已儲存。", ToastTone.Success);
     }
 
     private void BtnSaveSettings_Click(object sender, RoutedEventArgs e)
     {
+        var repoInput = string.IsNullOrWhiteSpace(TxtGitHubRepo.Text) ? DefaultGitHubRepo : TxtGitHubRepo.Text.Trim().Trim('/');
+        if (!ValidGitHubRepoRegex.IsMatch(repoInput))
+        {
+            ShowToast("GitHub 儲存庫格式無效，請使用「owner/repo」格式。", ToastTone.Warning);
+            return;
+        }
+
+        if (!int.TryParse(TxtUpdateIntervalHours.Text.Trim(), out int intervalHours) || intervalHours < 4 || intervalHours > 168)
+        {
+            ShowToast("病毒庫自動更新間隔須為 4 至 168 小時之間的整數。", ToastTone.Warning);
+            return;
+        }
+
         var s = _orchestrator.Settings.Current;
-        s.GitHubUpdateRepo = string.IsNullOrWhiteSpace(TxtGitHubRepo.Text) ? "c07411994-star/SentinelGuard" : TxtGitHubRepo.Text.Trim();
+        s.GitHubUpdateRepo = repoInput;
         s.AutoCheckAppUpdatesOnStartup = OptAutoCheckAppUpdate.IsChecked == true;
         s.MinimizeToTrayOnClose = OptMinimizeToTray.IsChecked == true;
         s.AutoUpdateClamDbEnabled = OptAutoUpdateClam.IsChecked == true;
-        if (int.TryParse(TxtUpdateIntervalHours.Text, out int intervalHours) && intervalHours is >= 4 and <= 168)
-        {
-            s.AutoUpdateIntervalHours = intervalHours;
-        }
+        s.AutoUpdateIntervalHours = intervalHours;
         s.AutoStartClamdAfterUpdate = OptAutoStartClamd.IsChecked == true;
         if (!_orchestrator.IsPortableMode) SetWindowsStartupEnabled(OptStartWithWindows.IsChecked == true);
 
@@ -1040,34 +1601,72 @@ public partial class MainWindow : Window
         s.EnableCloudHashLookup = OptCloudHash.IsChecked == true;
         s.VirusTotalApiKey = TxtVtApiKey.Text.Trim();
         _orchestrator.Settings.Save();
+
+        UpdateClamShortInfoText();
         LogActivity("已儲存全部進階設定。");
-        MessageBox.Show("設定已儲存。", "SentinelGuard", MessageBoxButton.OK, MessageBoxImage.Information);
+        ShowToast("進階設定已儲存。", ToastTone.Success);
     }
 
     private async void BtnClearCache_Click(object sender, RoutedEventArgs e)
     {
-        _orchestrator.Cache.Clear();
-        LogActivity("已清除掃描快取。");
-        await RefreshHealthStatusAsync();
-        MessageBox.Show("掃描快取已清除。", "SentinelGuard", MessageBoxButton.OK, MessageBoxImage.Information);
+        BtnClearCache.IsEnabled = false;
+        try
+        {
+            await Task.Run(() => _orchestrator.Cache.Clear());
+            LogActivity("已清除掃描快取。");
+            await RefreshHealthStatusAsync();
+            ShowToast("掃描快取已清除。", ToastTone.Success);
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"清除快取失敗：{ex.Message}", ToastTone.Error);
+        }
+        finally
+        {
+            BtnClearCache.IsEnabled = true;
+        }
     }
 
     private async void BtnReloadEngines_Click(object sender, RoutedEventArgs e)
     {
-        _orchestrator.YaraX.RefreshDiscovery(_orchestrator.Settings.Current.CustomYaraXPath);
-        _orchestrator.YaraX.EnsureCompiledRules(forceRecompile: true);
-        _orchestrator.ClamAv.RefreshDiscovery(_orchestrator.Settings.Current.CustomClamAvDir);
-        _orchestrator.Sigma.ReloadRules();
-        await RefreshHealthStatusAsync();
-        LogActivity("已重新載入所有規則與引擎。");
+        BtnReloadEngines.IsEnabled = false;
+        BtnReloadEngines.Content = "載入中...";
+        try
+        {
+            var customYara = _orchestrator.Settings.Current.CustomYaraXPath;
+            var customClam = _orchestrator.Settings.Current.CustomClamAvDir;
+            await Task.Run(() =>
+            {
+                _orchestrator.YaraX.RefreshDiscovery(customYara);
+                _orchestrator.YaraX.EnsureCompiledRules(forceRecompile: true);
+                _orchestrator.ClamAv.RefreshDiscovery(customClam);
+                _orchestrator.Sigma.ReloadRules();
+            });
+            await RefreshHealthStatusAsync();
+            LogActivity("已重新載入所有規則與引擎。");
+            ShowToast("已重新載入 YARA、ClamAV 與 Sigma 規則。", ToastTone.Success);
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"重新載入引擎失敗：{ex.Message}", ToastTone.Error);
+        }
+        finally
+        {
+            BtnReloadEngines.Content = "重新載入規則";
+            BtnReloadEngines.IsEnabled = true;
+        }
     }
 
-    private async Task CheckAppUpdateSilentlyAsync()
+    private async Task CheckAppUpdateSilentlyAsync(CancellationToken ct)
     {
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(8));
-            var check = await _orchestrator.AppUpdater.CheckForUpdatesAsync(_orchestrator.Settings.Current.GitHubUpdateRepo);
+            await Task.Delay(TimeSpan.FromSeconds(8), ct);
+            if (ct.IsCancellationRequested || _isExitingApplication) return;
+
+            var check = await _orchestrator.AppUpdater.CheckForUpdatesAsync(_orchestrator.Settings.Current.GitHubUpdateRepo, ct);
+            if (ct.IsCancellationRequested || _isExitingApplication) return;
+
             Dispatch(() =>
             {
                 _latestAppRelease = check;
@@ -1086,20 +1685,40 @@ public partial class MainWindow : Window
 
     private async void BtnCheckAppUpdate_Click(object sender, RoutedEventArgs e)
     {
-        BtnCheckAppUpdate.IsEnabled = false;
-        BtnApplyAppUpdate.Visibility = Visibility.Collapsed;
-        var repo = string.IsNullOrWhiteSpace(TxtGitHubRepo.Text) ? "c07411994-star/SentinelGuard" : TxtGitHubRepo.Text.Trim();
-        _orchestrator.Settings.Current.GitHubUpdateRepo = repo;
-        _orchestrator.Settings.Save();
+        var repo = string.IsNullOrWhiteSpace(TxtGitHubRepo.Text) ? DefaultGitHubRepo : TxtGitHubRepo.Text.Trim().Trim('/');
+        if (!ValidGitHubRepoRegex.IsMatch(repo))
+        {
+            ShowToast("GitHub 儲存庫格式無效，請先於進階設定修正。", ToastTone.Warning);
+            return;
+        }
 
-        AppUpdateStatusText.Text = $"正在檢查 GitHub ({repo}) 最新版本...";
-        var check = await _orchestrator.AppUpdater.CheckForUpdatesAsync(repo);
-        _latestAppRelease = check;
-        AppUpdateStatusText.Text = check.StatusMessage;
-        BtnApplyAppUpdate.Visibility = (check.IsUpdateAvailable && !string.IsNullOrWhiteSpace(check.DownloadUrl))
-            ? Visibility.Visible : Visibility.Collapsed;
-        LogActivity($"[更新檢查] {check.StatusMessage}");
-        BtnCheckAppUpdate.IsEnabled = true;
+        BtnCheckAppUpdate.IsEnabled = false;
+        BtnCheckAppUpdate.Content = "檢查中...";
+        BtnApplyAppUpdate.Visibility = Visibility.Collapsed;
+        try
+        {
+            _orchestrator.Settings.Current.GitHubUpdateRepo = repo;
+            _orchestrator.Settings.Save();
+
+            AppUpdateStatusText.Text = $"正在檢查 GitHub ({repo}) 最新版本...";
+            var check = await _orchestrator.AppUpdater.CheckForUpdatesAsync(repo, _lifecycleCts.Token);
+            _latestAppRelease = check;
+            AppUpdateStatusText.Text = check.StatusMessage;
+            BtnApplyAppUpdate.Visibility = (check.IsUpdateAvailable && !string.IsNullOrWhiteSpace(check.DownloadUrl))
+                ? Visibility.Visible : Visibility.Collapsed;
+            LogActivity($"[更新檢查] {check.StatusMessage}");
+            ShowToast(check.StatusMessage, check.IsUpdateAvailable ? ToastTone.Info : ToastTone.Success);
+        }
+        catch (Exception ex)
+        {
+            AppUpdateStatusText.Text = $"檢查更新失敗：{ex.Message}";
+            ShowToast($"檢查更新失敗：{ex.Message}", ToastTone.Warning);
+        }
+        finally
+        {
+            BtnCheckAppUpdate.Content = "檢查更新";
+            BtnCheckAppUpdate.IsEnabled = true;
+        }
     }
 
     private async void BtnApplyAppUpdate_Click(object sender, RoutedEventArgs e)
@@ -1116,98 +1735,180 @@ public partial class MainWindow : Window
         AppUpdateProgressBar.Value = 5;
         AppUpdateStatusText.Text = $"正在下載 v{_latestAppRelease.LatestVersion}...";
 
-        var (ok, msg) = await _orchestrator.AppUpdater.DownloadAndStageUpdateAsync(
-            _latestAppRelease,
-            pct => Dispatch(() => AppUpdateProgressBar.Value = pct));
-
-        AppUpdateStatusText.Text = msg;
-        LogActivity($"[軟體更新] {msg}");
-
-        if (ok)
+        try
         {
-            ExitApplicationCompletely();
+            var (ok, msg) = await _orchestrator.AppUpdater.DownloadAndStageUpdateAsync(
+                _latestAppRelease,
+                pct => Dispatch(() => AppUpdateProgressBar.Value = pct),
+                _lifecycleCts.Token);
+
+            AppUpdateStatusText.Text = msg;
+            LogActivity($"[軟體更新] {msg}");
+
+            if (ok)
+            {
+                ExitApplicationCompletely();
+                return;
+            }
+
+            ShowToast(msg, ToastTone.Warning);
         }
-        else
+        catch (Exception ex)
         {
-            AppUpdateProgressBar.Visibility = Visibility.Collapsed;
-            BtnCheckAppUpdate.IsEnabled = true;
-            BtnApplyAppUpdate.IsEnabled = true;
-            MessageBox.Show(msg, "線上更新失敗", MessageBoxButton.OK, MessageBoxImage.Warning);
+            AppUpdateStatusText.Text = $"更新失敗：{ex.Message}";
+            ShowToast($"線上更新失敗：{ex.Message}", ToastTone.Error);
         }
+
+        AppUpdateProgressBar.Visibility = Visibility.Collapsed;
+        BtnCheckAppUpdate.IsEnabled = true;
+        BtnApplyAppUpdate.IsEnabled = true;
     }
 
     private void BtnOpenGitHubRepo_Click(object sender, RoutedEventArgs e)
     {
-        var repo = string.IsNullOrWhiteSpace(TxtGitHubRepo.Text) ? "c07411994-star/SentinelGuard" : TxtGitHubRepo.Text.Trim().Trim('/');
-        Process.Start(new ProcessStartInfo($"https://github.com/{repo}") { UseShellExecute = true });
+        var repo = string.IsNullOrWhiteSpace(TxtGitHubRepo.Text) ? DefaultGitHubRepo : TxtGitHubRepo.Text.Trim().Trim('/');
+        if (!ValidGitHubRepoRegex.IsMatch(repo))
+        {
+            ShowToast("GitHub 儲存庫格式無效。", ToastTone.Warning);
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo($"https://github.com/{repo}") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"無法開啟瀏覽器：{ex.Message}", ToastTone.Error);
+        }
     }
 
     private async Task TriggerBackgroundDbUpdateAsync(bool showToast)
     {
         LogActivity("開始更新 ClamAV 病毒庫...");
-        var (ok, msg) = await _orchestrator.AutoUpdater.RunUpdateNowAsync(silentMode: showToast);
-        if (showToast) _trayIcon.ShowNotification("ClamAV 病毒庫更新", msg, isWarning: !ok);
+        try
+        {
+            var (ok, msg) = await _orchestrator.AutoUpdater.RunUpdateNowAsync(silentMode: showToast);
+            if (showToast) _trayIcon.ShowNotification("ClamAV 病毒庫更新", msg, isWarning: !ok);
+        }
+        catch (Exception ex)
+        {
+            LogActivity($"ClamAV 病毒庫更新失敗：{ex.Message}");
+        }
     }
 
     private void OnAutoUpdateCompleted(bool success, string message)
     {
-        Dispatch(async () =>
+        Dispatch(() =>
         {
             LogActivity(message);
-            await RefreshHealthStatusAsync();
+            _ = RefreshHealthStatusAsync();
         });
     }
 
     private async void BtnUpdateClamDb_Click(object sender, RoutedEventArgs e)
     {
         BtnUpdateClamDb.IsEnabled = false;
+        BtnUpdateClamDb.Content = "更新中...";
         EngineConsoleOutput.Clear();
         AppendEngineLog("正在執行 freshclam 更新 ClamAV 病毒庫...");
-        var (_, msg) = await _orchestrator.AutoUpdater.RunUpdateNowAsync(silentMode: false);
-        AppendEngineLog(msg);
-        LogActivity(msg);
-        BtnUpdateClamDb.IsEnabled = true;
-        await RefreshHealthStatusAsync();
+        try
+        {
+            var (ok, msg) = await _orchestrator.AutoUpdater.RunUpdateNowAsync(silentMode: false);
+            AppendEngineLog(msg);
+            LogActivity(msg);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+            await RefreshHealthStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            AppendEngineLog($"更新發生例外：{ex.Message}");
+            ShowToast($"病毒庫更新失敗：{ex.Message}", ToastTone.Error);
+        }
+        finally
+        {
+            BtnUpdateClamDb.Content = "立即更新病毒庫";
+            BtnUpdateClamDb.IsEnabled = true;
+        }
     }
 
     private async void BtnStartClamd_Click(object sender, RoutedEventArgs e)
     {
         BtnStartClamd.IsEnabled = false;
         BtnHomeWakeClamd.IsEnabled = false;
+        BtnHomeWakeClamd.Content = "啟動中...";
         AppendEngineLog("正在啟動 clamd 記憶體常駐引擎...");
-        var (_, msg) = await _orchestrator.ClamAv.StartClamdAsync(
-            _orchestrator.Settings.Current.ClamdPort,
-            line => Dispatch(() => AppendEngineLog(line)));
-        AppendEngineLog(msg);
-        LogActivity(msg);
-        BtnStartClamd.IsEnabled = true;
-        BtnHomeWakeClamd.IsEnabled = true;
-        await RefreshHealthStatusAsync();
+        try
+        {
+            var (ok, msg) = await _orchestrator.ClamAv.StartClamdAsync(
+                _orchestrator.Settings.Current.ClamdPort,
+                line => Dispatch(() => AppendEngineLog(line)));
+            AppendEngineLog(msg);
+            LogActivity(msg);
+            ShowToast(msg, ok ? ToastTone.Success : ToastTone.Warning);
+            await RefreshHealthStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            AppendEngineLog($"啟動 clamd 失敗：{ex.Message}");
+            ShowToast($"啟動 clamd 失敗：{ex.Message}", ToastTone.Error);
+        }
+        finally
+        {
+            BtnHomeWakeClamd.Content = "啟動常駐";
+            BtnStartClamd.IsEnabled = true;
+            BtnHomeWakeClamd.IsEnabled = true;
+        }
     }
 
     private async void BtnStopClamd_Click(object sender, RoutedEventArgs e)
     {
-        _orchestrator.ClamAv.StopManagedClamd();
-        AppendEngineLog("已停止 clamd 常駐引擎並釋放記憶體。");
-        await RefreshHealthStatusAsync();
+        BtnStopClamd.IsEnabled = false;
+        try
+        {
+            await Task.Run(() => _orchestrator.ClamAv.StopManagedClamd());
+            AppendEngineLog("已停止 clamd 常駐引擎並釋放記憶體。");
+            ShowToast("已停止 clamd 並釋放記憶體。", ToastTone.Info);
+            await RefreshHealthStatusAsync();
+        }
+        finally
+        {
+            BtnStopClamd.IsEnabled = true;
+        }
     }
 
     private void BtnOpenYaraFolder_Click(object sender, RoutedEventArgs e)
     {
-        Directory.CreateDirectory(_orchestrator.YaraX.RulesDirectory);
-        Process.Start(new ProcessStartInfo("explorer.exe", _orchestrator.YaraX.RulesDirectory) { UseShellExecute = true });
+        try
+        {
+            Directory.CreateDirectory(_orchestrator.YaraX.RulesDirectory);
+            Process.Start(new ProcessStartInfo("explorer.exe", _orchestrator.YaraX.RulesDirectory) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"無法開啟規則資料夾：{ex.Message}", ToastTone.Error);
+        }
+    }
+
+    private void ExclusionsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        BtnRemoveExclusion.IsEnabled = ExclusionsList.SelectedItem is string;
     }
 
     private void BtnAddExclusion_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFolderDialog { Title = "選擇要排除掃描的資料夾" };
-        if (dlg.ShowDialog() == true &&
-            !_orchestrator.Settings.Current.ExcludedPaths.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
+        if (dlg.ShowDialog() != true) return;
+
+        if (_orchestrator.Settings.Current.ExcludedPaths.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
         {
-            _orchestrator.Settings.Current.ExcludedPaths.Add(dlg.FolderName);
-            _orchestrator.Settings.Save();
-            LoadSettingsIntoUi();
+            ShowToast("此路徑已在排除白名單中。", ToastTone.Info);
+            return;
         }
+
+        _orchestrator.Settings.Current.ExcludedPaths.Add(dlg.FolderName);
+        _orchestrator.Settings.Save();
+        LoadSettingsIntoUi();
+        ShowToast($"已新增排除路徑：{Path.GetFileName(dlg.FolderName)}", ToastTone.Success);
     }
 
     private void BtnRemoveExclusion_Click(object sender, RoutedEventArgs e)
@@ -1217,10 +1918,24 @@ public partial class MainWindow : Window
             _orchestrator.Settings.Current.ExcludedPaths.Remove(path);
             _orchestrator.Settings.Save();
             LoadSettingsIntoUi();
+            ShowToast("已移除選取的排除路徑。", ToastTone.Info);
         }
     }
 
     // ==================== HELPERS ====================
+
+    private void CopyTextSafely(string text, string successMessage)
+    {
+        try
+        {
+            Clipboard.SetText(text);
+            ShowToast(successMessage, ToastTone.Success);
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"剪貼簿暫時被其他程式鎖定，請重試（{ex.Message}）。", ToastTone.Warning);
+        }
+    }
 
     private static bool IsWindowsStartupEnabled()
     {
@@ -1252,6 +1967,10 @@ public partial class MainWindow : Window
         _activityFeed.Insert(0, stamped);
         while (_activityFeed.Count > 80) _activityFeed.RemoveAt(_activityFeed.Count - 1);
         HomeLatestActivityText.Text = stamped;
+        if (DashboardActivityList.Visibility == Visibility.Visible)
+        {
+            BtnClearActivityFeed.Visibility = Visibility.Visible;
+        }
     }
 
     private void AppendEngineLog(string line)
@@ -1265,19 +1984,30 @@ public partial class MainWindow : Window
         badge.Text = text;
         (container.Background, container.BorderBrush, badge.Foreground) = ok switch
         {
-            true => (BrushHex("#0F2D25"), BrushHex("#1F6652"), BrushHex("#6EE7B7")),
-            false => (BrushHex("#381518"), BrushHex("#8B2930"), BrushHex("#FCA5A5")),
-            null => (BrushHex("#2B2110"), BrushHex("#785315"), BrushHex("#FDE047"))
+            true => (BadgeOkBg, BadgeOkBd, BadgeOkFg),
+            false => (BadgeErrBg, BadgeErrBd, BadgeErrFg),
+            null => (BadgeWarnBg, BadgeWarnBd, BadgeWarnFg)
         };
     }
 
-    private static SolidColorBrush BrushHex(string hex) =>
-        (SolidColorBrush)new BrushConverter().ConvertFromString(hex)!;
-
     private void Dispatch(Action action)
     {
-        if (Dispatcher.CheckAccess()) action();
-        else Dispatcher.Invoke(action);
+        if (_isExitingApplication || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+
+        if (Dispatcher.CheckAccess())
+        {
+            action();
+        }
+        else
+        {
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (_isExitingApplication || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                    return;
+                action();
+            });
+        }
     }
 
     [DllImport("kernel32.dll")]

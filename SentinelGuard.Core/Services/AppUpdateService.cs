@@ -31,11 +31,12 @@ public sealed class AppUpdateCheckResult
 /// </summary>
 public sealed class AppUpdateService
 {
-    private static readonly HttpClient Http = CreateHttpClient();
+    private static readonly HttpClient ApiHttp = CreateHttpClient(TimeSpan.FromSeconds(25));
+    private static readonly HttpClient DownloadHttp = CreateHttpClient(TimeSpan.FromMinutes(10));
 
-    private static HttpClient CreateHttpClient()
+    private static HttpClient CreateHttpClient(TimeSpan timeout)
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        var client = new HttpClient { Timeout = timeout };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("SentinelGuard-Updater", "1.0"));
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         return client;
@@ -48,12 +49,104 @@ public sealed class AppUpdateService
         return v is null ? "1.0.0" : $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
     }
 
+    public static bool IsValidGitHubRepo(string? githubRepo)
+    {
+        if (string.IsNullOrWhiteSpace(githubRepo)) return false;
+        var trimmed = githubRepo.Trim().Trim('/');
+        var parts = trimmed.Split('/');
+        if (parts.Length != 2) return false;
+        return IsValidRepoSegment(parts[0]) && IsValidRepoSegment(parts[1]);
+    }
+
+    private static bool IsValidRepoSegment(string segment)
+    {
+        if (string.IsNullOrEmpty(segment) || segment.Length > 100 || segment is "." or ".." || segment.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        foreach (char c in segment)
+        {
+            if (!(char.IsLetterOrDigit(c) || c is '-' or '_' or '.'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static bool IsTrustedGitHubDownloadUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        if (!uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+
+        var host = uri.Host;
+        return host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".github.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsNewerVersion(string currentVersion, string latestTagOrVersion)
+    {
+        if (!TryParseNormalizedVersion(currentVersion, out var curVer, out bool curPre) ||
+            !TryParseNormalizedVersion(latestTagOrVersion, out var latVer, out bool latPre))
+        {
+            return false;
+        }
+
+        int cmp = latVer.CompareTo(curVer);
+        if (cmp != 0) return cmp > 0;
+        // Stable release (e.g. 1.2.0) is newer than prerelease (e.g. 1.2.0-beta)
+        return curPre && !latPre;
+    }
+
+    private static bool TryParseNormalizedVersion(string? raw, out Version normalized, out bool isPrerelease)
+    {
+        normalized = new Version(0, 0, 0, 0);
+        isPrerelease = false;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        var s = raw.Trim().TrimStart('v', 'V');
+        int dashIdx = s.IndexOf('-');
+        if (dashIdx >= 0)
+        {
+            isPrerelease = dashIdx + 1 < s.Length;
+            s = s[..dashIdx];
+        }
+        int plusIdx = s.IndexOf('+');
+        if (plusIdx >= 0)
+        {
+            s = s[..plusIdx];
+        }
+
+        if (string.IsNullOrWhiteSpace(s)) return false;
+
+        // Support single-component tags like "v2" -> "2.0"
+        if (!s.Contains('.'))
+        {
+            s += ".0";
+        }
+
+        if (!Version.TryParse(s, out var parsed))
+        {
+            return false;
+        }
+
+        normalized = new Version(
+            Math.Max(0, parsed.Major),
+            Math.Max(0, parsed.Minor),
+            Math.Max(0, parsed.Build),
+            Math.Max(0, parsed.Revision));
+        return true;
+    }
+
     public async Task<AppUpdateCheckResult> CheckForUpdatesAsync(string githubRepo, CancellationToken cancellationToken = default)
     {
         var currentStr = GetCurrentVersionString();
         var result = new AppUpdateCheckResult { CurrentVersion = currentStr };
 
-        if (string.IsNullOrWhiteSpace(githubRepo) || !githubRepo.Contains('/'))
+        if (!IsValidGitHubRepo(githubRepo))
         {
             result.StatusMessage = "GitHub 儲存庫格式不正確（請使用 owner/repo）。";
             return result;
@@ -64,7 +157,7 @@ public sealed class AppUpdateService
 
         try
         {
-            using var resp = await Http.GetAsync(apiUrl, cancellationToken);
+            using var resp = await ApiHttp.GetAsync(apiUrl, cancellationToken);
             if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
             {
                 result.Success = true;
@@ -125,9 +218,7 @@ public sealed class AppUpdateService
                 }
             }
 
-            bool isNewer = Version.TryParse(currentStr, out var curVer) &&
-                           Version.TryParse(latestClean, out var latVer) &&
-                           latVer > curVer;
+            bool isNewer = IsNewerVersion(currentStr, tag);
 
             result.Success = true;
             result.IsUpdateAvailable = isNewer;
@@ -148,9 +239,19 @@ public sealed class AppUpdateService
         Action<double>? onProgressPercent = null,
         CancellationToken cancellationToken = default)
     {
-        if (!release.IsUpdateAvailable || string.IsNullOrWhiteSpace(release.DownloadUrl))
+        if (release is null || !release.IsUpdateAvailable || string.IsNullOrWhiteSpace(release.DownloadUrl))
         {
             return (false, "此版本沒有可自動下載的更新檔，請開啟 GitHub 頁面手動下載。");
+        }
+
+        if (!IsTrustedGitHubDownloadUrl(release.DownloadUrl))
+        {
+            return (false, "安全驗證失敗：更新檔下載網址非受信任的 GitHub HTTPS 來源。");
+        }
+
+        if (string.IsNullOrWhiteSpace(release.Sha256AssetUrl) || !IsTrustedGitHubDownloadUrl(release.Sha256AssetUrl))
+        {
+            return (false, "安全驗證失敗：此版本缺少受信任的 SHA-256 校驗檔，已中止自動更新。");
         }
 
         var currentExe = Environment.ProcessPath;
@@ -167,7 +268,16 @@ public sealed class AppUpdateService
 
         try
         {
-            using (var resp = await Http.GetAsync(release.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
+            // Fetch & validate SHA-256 manifest first so malformed manifests fail fast
+            var shaText = (await ApiHttp.GetStringAsync(release.Sha256AssetUrl, cancellationToken)).Trim();
+            var expectedHash = shaText.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+            if (!IsHexSha256(expectedHash))
+            {
+                TryDeleteDirectory(stageDir);
+                return (false, "安全驗證失敗：遠端 SHA-256 校驗檔格式不正確，已中止更新。");
+            }
+
+            using (var resp = await DownloadHttp.GetAsync(release.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
             {
                 resp.EnsureSuccessStatusCode();
                 long totalBytes = resp.Content.Headers.ContentLength ?? release.AssetSizeBytes;
@@ -185,19 +295,13 @@ public sealed class AppUpdateService
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(release.Sha256AssetUrl))
+            await using (var verifyStream = File.OpenRead(downloadPath))
             {
-                var shaText = (await Http.GetStringAsync(release.Sha256AssetUrl, cancellationToken)).Trim();
-                var expectedHash = shaText.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-                if (expectedHash.Length == 64)
+                var actualHash = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, cancellationToken)).ToLowerInvariant();
+                if (!actualHash.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
                 {
-                    await using var verifyStream = File.OpenRead(downloadPath);
-                    var actualHash = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, cancellationToken)).ToLowerInvariant();
-                    if (!actualHash.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Directory.Delete(stageDir, recursive: true);
-                        return (false, "安全驗證失敗：下載檔案 SHA-256 雜湊不符，已自動中止更新！");
-                    }
+                    TryDeleteDirectory(stageDir);
+                    return (false, "安全驗證失敗：下載檔案 SHA-256 雜湊不符，已自動中止更新！");
                 }
             }
 
@@ -205,7 +309,7 @@ public sealed class AppUpdateService
             Directory.CreateDirectory(payloadDir);
             if (isZip)
             {
-                ZipFile.ExtractToDirectory(downloadPath, payloadDir, overwriteFiles: true);
+                ExtractZipSafely(downloadPath, payloadDir);
             }
             else
             {
@@ -218,23 +322,29 @@ public sealed class AppUpdateService
             var runtimeDir = Path.Combine(exeDir, "runtime");
             bool hasPortableRuntime = Directory.Exists(runtimeDir);
 
+            string EscBat(string p) => p.Replace("%", "%%");
+
             var sb = new StringBuilder();
             sb.AppendLine("@echo off");
             sb.AppendLine("chcp 65001 >nul");
+            sb.AppendLine("set /a retries=0");
             sb.AppendLine("timeout /t 2 /nobreak >nul");
             sb.AppendLine(":retry");
-            sb.AppendLine($"xcopy /y /q \"{payloadDir}\\*\" \"{exeDir}\\\" >nul 2>&1");
+            sb.AppendLine($"xcopy /e /y /q /i \"{EscBat(payloadDir)}\\*\" \"{EscBat(exeDir)}\\\" >nul 2>&1");
             sb.AppendLine("if errorlevel 1 (");
+            sb.AppendLine("  set /a retries+=1");
+            sb.AppendLine("  if %retries% GEQ 20 goto cleanup");
             sb.AppendLine("  timeout /t 1 /nobreak >nul");
             sb.AppendLine("  goto retry");
             sb.AppendLine(")");
-            sb.AppendLine($"rmdir /s /q \"{stageDir}\" >nul 2>&1");
+            sb.AppendLine(":cleanup");
+            sb.AppendLine($"rmdir /s /q \"{EscBat(stageDir)}\" >nul 2>&1");
             if (hasPortableRuntime)
             {
-                sb.AppendLine($"set \"DOTNET_ROOT={runtimeDir}\"");
+                sb.AppendLine($"set \"DOTNET_ROOT={EscBat(runtimeDir)}\"");
                 sb.AppendLine("set \"DOTNET_MULTILEVEL_LOOKUP=0\"");
             }
-            sb.AppendLine($"start \"\" \"{currentExe}\"");
+            sb.AppendLine($"start \"\" \"{EscBat(currentExe)}\"");
             sb.AppendLine("del \"%~f0\"");
 
             await File.WriteAllTextAsync(swapScriptPath, sb.ToString(), new UTF8Encoding(false), cancellationToken);
@@ -251,8 +361,58 @@ public sealed class AppUpdateService
         }
         catch (Exception ex)
         {
-            try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true); } catch { }
+            TryDeleteDirectory(stageDir);
             return (false, $"下載或套用更新失敗：{ex.Message}");
         }
+    }
+
+    private static bool IsHexSha256(string s)
+    {
+        if (s.Length != 64) return false;
+        foreach (char c in s)
+        {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void ExtractZipSafely(string zipPath, string destinationDir)
+    {
+        string destFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destinationDir)) + Path.DirectorySeparatorChar;
+        using var archive = ZipFile.OpenRead(zipPath);
+        foreach (var entry in archive.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.FullName)) continue;
+            string outPath = Path.GetFullPath(Path.Combine(destFull, entry.FullName));
+            if (!outPath.StartsWith(destFull, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"安全攔截：更新壓縮檔包含非法路徑穿越項目 ({entry.FullName})。");
+            }
+
+            if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
+            {
+                Directory.CreateDirectory(outPath);
+                continue;
+            }
+
+            var parent = Path.GetDirectoryName(outPath);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+            entry.ExtractToFile(outPath, overwrite: true);
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+        }
+        catch { }
     }
 }

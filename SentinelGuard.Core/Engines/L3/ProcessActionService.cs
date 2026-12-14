@@ -12,8 +12,9 @@ public static class ProcessActionService
 
     private static readonly HashSet<string> ProtectedSystemProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
-        "System", "Registry", "smss", "csrss", "wininit", "services", "lsass",
-        "winlogon", "svchost", "dwm", "explorer", "MsMpEng", "NisSrv", "SentinelGuard.UI"
+        "System", "Idle", "Registry", "Memory Compression", "smss", "csrss", "wininit", "services", "lsass", "lsaiso",
+        "winlogon", "svchost", "dwm", "explorer", "MsMpEng", "NisSrv", "SecurityHealthService",
+        "SentinelGuard", "SentinelGuard.UI", "clamd", "freshclam", "yr"
     };
 
     public static (bool Success, string Message) SuspendProcess(int pid)
@@ -72,8 +73,20 @@ public static class ProcessActionService
         try
         {
             using var proc = Process.GetProcessById(pid);
+            if (!proc.ProcessName.Equals(processName, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, $"PID {pid} 已變更為其他行程 ({proc.ProcessName})，已中止終止操作。");
+            }
             proc.Kill(entireProcessTree: true);
             return (true, $"已強制終止行程樹 {processName} (PID {pid})。");
+        }
+        catch (ArgumentException)
+        {
+            return (false, $"行程 {processName} (PID {pid}) 已自行結束。");
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return (false, $"存取被拒，無法終止 {processName} (PID {pid})，可能需要以系統管理員身分執行。");
         }
         catch (Exception ex)
         {

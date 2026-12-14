@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using SentinelGuard.Core.Models;
@@ -14,6 +15,7 @@ namespace SentinelGuard.Core.Engines.L1;
 public sealed class YaraXEngine
 {
     private readonly string _compiledRulePath;
+    private readonly string _compiledRuleSigPath;
     private readonly object _compileLock = new();
 
     public string RulesDirectory { get; }
@@ -27,6 +29,7 @@ public sealed class YaraXEngine
         Directory.CreateDirectory(rulesDirectory);
         Directory.CreateDirectory(appDataDirectory);
         _compiledRulePath = Path.Combine(appDataDirectory, "compiled_rules.yarc");
+        _compiledRuleSigPath = _compiledRulePath + ".sig";
         RefreshDiscovery(customExecutablePath);
     }
 
@@ -52,9 +55,19 @@ public sealed class YaraXEngine
                 }
             };
             proc.Start();
-            var output = proc.StandardOutput.ReadToEnd().Trim();
-            proc.WaitForExit(3000);
-            Version = string.IsNullOrWhiteSpace(output) ? "YARA-X" : output;
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(3000))
+            {
+                TryKillProcess(proc);
+                Version = "YARA-X";
+            }
+            else
+            {
+                var output = stdoutTask.GetAwaiter().GetResult().Trim();
+                _ = stderrTask.GetAwaiter().GetResult();
+                Version = string.IsNullOrWhiteSpace(output) ? "YARA-X" : output;
+            }
 
             // Pre-compile rules right away if needed
             EnsureCompiledRules();
@@ -75,7 +88,8 @@ public sealed class YaraXEngine
     }
 
     /// <summary>
-    /// Compiles all .yar/.yara files into a cached binary .yarc file when missing or stale.
+    /// Compiles all .yar/.yara files into a cached binary .yarc file when missing or stale
+    /// (detecting added, modified, OR deleted rule files via a manifest fingerprint).
     /// </summary>
     public string? EnsureCompiledRules(bool forceRecompile = false)
     {
@@ -85,16 +99,21 @@ public sealed class YaraXEngine
 
         lock (_compileLock)
         {
-            if (!forceRecompile && File.Exists(_compiledRulePath))
+            string currentSig = ComputeRuleSetFingerprint(ruleFiles);
+            if (!forceRecompile && File.Exists(_compiledRulePath) && File.Exists(_compiledRuleSigPath))
             {
-                var compiledTime = File.GetLastWriteTimeUtc(_compiledRulePath);
-                bool anyNewer = ruleFiles.Any(f => File.GetLastWriteTimeUtc(f) > compiledTime);
-                if (!anyNewer)
+                try
                 {
-                    return _compiledRulePath;
+                    var savedSig = File.ReadAllText(_compiledRuleSigPath).Trim();
+                    if (string.Equals(savedSig, currentSig, StringComparison.Ordinal))
+                    {
+                        return _compiledRulePath;
+                    }
                 }
+                catch { }
             }
 
+            string tmpCompiledPath = $"{_compiledRulePath}.{Guid.NewGuid():N}.tmp";
             try
             {
                 using var proc = new Process
@@ -113,7 +132,7 @@ public sealed class YaraXEngine
                 proc.StartInfo.ArgumentList.Add("--disable-warnings");
                 proc.StartInfo.ArgumentList.Add("--ignore-invalid-rules");
                 proc.StartInfo.ArgumentList.Add("--output");
-                proc.StartInfo.ArgumentList.Add(_compiledRulePath);
+                proc.StartInfo.ArgumentList.Add(tmpCompiledPath);
 
                 foreach (var rf in ruleFiles)
                 {
@@ -121,17 +140,71 @@ public sealed class YaraXEngine
                 }
 
                 proc.Start();
-                proc.WaitForExit(15_000);
+                // Drain both pipes asynchronously to prevent OS pipe buffer deadlock
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                var stderrTask = proc.StandardError.ReadToEndAsync();
 
-                if (proc.ExitCode == 0 && File.Exists(_compiledRulePath))
+                if (!proc.WaitForExit(15_000))
                 {
+                    TryKillProcess(proc);
+                    return null;
+                }
+
+                _ = stdoutTask.GetAwaiter().GetResult();
+                _ = stderrTask.GetAwaiter().GetResult();
+
+                if (proc.ExitCode == 0 && File.Exists(tmpCompiledPath))
+                {
+                    File.Move(tmpCompiledPath, _compiledRulePath, overwrite: true);
+                    tmpCompiledPath = string.Empty;
+                    try { File.WriteAllText(_compiledRuleSigPath, currentSig); } catch { }
                     return _compiledRulePath;
                 }
             }
             catch { }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tmpCompiledPath))
+                {
+                    try { File.Delete(tmpCompiledPath); } catch { }
+                }
+            }
 
             return null;
         }
+    }
+
+    private static string ComputeRuleSetFingerprint(string[] ruleFiles)
+    {
+        var sb = new StringBuilder();
+        foreach (var file in ruleFiles.OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var fi = new FileInfo(file);
+                sb.Append(fi.FullName.ToLowerInvariant())
+                  .Append('|')
+                  .Append(fi.Length)
+                  .Append('|')
+                  .Append(fi.LastWriteTimeUtc.Ticks)
+                  .Append('\n');
+            }
+            catch { }
+        }
+
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
+    }
+
+    private static void TryKillProcess(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
+            {
+                proc.Kill(entireProcessTree: true);
+            }
+        }
+        catch { }
     }
 
     /// <summary>
@@ -162,10 +235,21 @@ public sealed class YaraXEngine
         var ruleFiles = compiledPath is null ? GetRuleFiles() : [];
         if (compiledPath is null && ruleFiles.Length == 0) return resultsByPath;
 
+        var validPaths = new List<string>(filePaths.Count);
+        foreach (var fp in filePaths)
+        {
+            if (!string.IsNullOrWhiteSpace(fp) && File.Exists(fp))
+            {
+                validPaths.Add(fp);
+            }
+        }
+        if (validPaths.Count == 0) return resultsByPath;
+
         string? tempListFile = null;
+        Process? proc = null;
         try
         {
-            using var proc = new Process
+            proc = new Process
             {
                 StartInfo = new ProcessStartInfo
                 {
@@ -185,6 +269,8 @@ public sealed class YaraXEngine
             proc.StartInfo.ArgumentList.Add("--disable-warnings");
             proc.StartInfo.ArgumentList.Add("--skip-larger");
             proc.StartInfo.ArgumentList.Add("31457280");
+            proc.StartInfo.ArgumentList.Add("--timeout");
+            proc.StartInfo.ArgumentList.Add(validPaths.Count == 1 ? "10" : "15");
             proc.StartInfo.ArgumentList.Add("--threads");
             proc.StartInfo.ArgumentList.Add(lowCpuMode ? "2" : Math.Clamp(Environment.ProcessorCount / 2, 2, 4).ToString());
 
@@ -199,15 +285,10 @@ public sealed class YaraXEngine
                 proc.StartInfo.ArgumentList.Add("--compiled-rules");
             }
 
-            if (filePaths.Count == 1)
-            {
-                proc.StartInfo.ArgumentList.Add("--timeout");
-                proc.StartInfo.ArgumentList.Add("10");
-            }
-            else
+            if (validPaths.Count > 1)
             {
                 tempListFile = Path.Combine(Path.GetTempPath(), $"sg_yara_list_{Guid.NewGuid():N}.txt");
-                await File.WriteAllLinesAsync(tempListFile, filePaths, new UTF8Encoding(false), cancellationToken);
+                await File.WriteAllLinesAsync(tempListFile, validPaths, new UTF8Encoding(false), cancellationToken);
                 proc.StartInfo.ArgumentList.Add("--scan-list");
             }
 
@@ -224,7 +305,7 @@ public sealed class YaraXEngine
                 }
             }
 
-            proc.StartInfo.ArgumentList.Add(tempListFile ?? filePaths[0]);
+            proc.StartInfo.ArgumentList.Add(tempListFile ?? validPaths[0]);
 
             proc.Start();
             try
@@ -241,11 +322,12 @@ public sealed class YaraXEngine
 
             if (!string.IsNullOrWhiteSpace(stdout))
             {
-                ParseBatchNdjsonOutput(stdout, filePaths.Count == 1 ? filePaths[0] : null, resultsByPath);
+                ParseBatchNdjsonOutput(stdout, validPaths.Count == 1 ? validPaths[0] : null, resultsByPath);
             }
         }
         catch (OperationCanceledException)
         {
+            if (proc is not null) TryKillProcess(proc);
             throw;
         }
         catch
@@ -254,6 +336,7 @@ public sealed class YaraXEngine
         }
         finally
         {
+            proc?.Dispose();
             if (tempListFile is not null)
             {
                 try { File.Delete(tempListFile); } catch { }

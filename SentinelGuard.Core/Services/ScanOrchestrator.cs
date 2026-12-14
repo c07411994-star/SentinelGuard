@@ -119,20 +119,60 @@ public sealed class ScanOrchestrator : IDisposable
 
     public bool IsExcluded(string path)
     {
-        if (IsPortableMode && path.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(path)) return false;
+
+        string normalizedPath;
+        try
+        {
+            normalizedPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch
+        {
+            normalizedPath = Path.TrimEndingDirectorySeparator(path.Trim());
+        }
+
+        if (IsPortableMode && IsSameOrSubPath(normalizedPath, AppContext.BaseDirectory))
         {
             return true;
         }
 
-        foreach (var ex in Settings.Current.ExcludedPaths)
+        var exclusions = Settings.Current.ExcludedPaths;
+        if (exclusions is null) return false;
+
+        foreach (var ex in exclusions)
         {
             if (string.IsNullOrWhiteSpace(ex)) continue;
-            if (path.StartsWith(ex, StringComparison.OrdinalIgnoreCase))
+            if (IsSameOrSubPath(normalizedPath, ex))
             {
                 return true;
             }
         }
         return false;
+    }
+
+    private static bool IsSameOrSubPath(string normalizedTargetPath, string basePath)
+    {
+        string normalizedBase;
+        try
+        {
+            normalizedBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath));
+        }
+        catch
+        {
+            normalizedBase = Path.TrimEndingDirectorySeparator(basePath.Trim());
+        }
+
+        if (string.IsNullOrEmpty(normalizedBase)) return false;
+        if (normalizedTargetPath.Equals(normalizedBase, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Enforce directory boundary so "C:\App" never excludes "C:\AppEvil\malware.exe"
+        return normalizedTargetPath.Length > normalizedBase.Length &&
+               normalizedTargetPath.StartsWith(normalizedBase, StringComparison.OrdinalIgnoreCase) &&
+               (normalizedTargetPath[normalizedBase.Length] == Path.DirectorySeparatorChar ||
+                normalizedTargetPath[normalizedBase.Length] == Path.AltDirectorySeparatorChar);
     }
 
     public bool ShouldFastSkipMedia(string filePath, bool forceDeepScan)
@@ -343,7 +383,7 @@ public sealed class ScanOrchestrator : IDisposable
                 }
             }
 
-            // 2. Startup folders (all depths, all files)
+            // 2. Startup folders (all depths, all files, never prune dev names)
             foreach (var startupDir in new[]
             {
                 Environment.GetFolderPath(Environment.SpecialFolder.Startup),
@@ -352,7 +392,7 @@ public sealed class ScanOrchestrator : IDisposable
             {
                 if (!string.IsNullOrWhiteSpace(startupDir) && Directory.Exists(startupDir))
                 {
-                    EnumerateFilesSafely(startupDir, set, maxDepth: 4, highRiskExtensionsOnly: false, cancellationToken);
+                    EnumerateFilesSafely(startupDir, set, maxDepth: 4, highRiskExtensionsOnly: false, pruneDevDirs: false, cancellationToken);
                 }
             }
 
@@ -366,7 +406,7 @@ public sealed class ScanOrchestrator : IDisposable
             {
                 if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
                 {
-                    EnumerateFilesSafely(dir, set, maxDepth: 2, highRiskExtensionsOnly: true, cancellationToken);
+                    EnumerateFilesSafely(dir, set, maxDepth: 2, highRiskExtensionsOnly: true, pruneDevDirs: true, cancellationToken);
                 }
             }
 
@@ -402,7 +442,7 @@ public sealed class ScanOrchestrator : IDisposable
                 }
                 else if (Directory.Exists(target))
                 {
-                    EnumerateFilesSafely(target, set, maxDepth: 32, highRiskExtensionsOnly: false, cancellationToken);
+                    EnumerateFilesSafely(target, set, maxDepth: 32, highRiskExtensionsOnly: false, pruneDevDirs: false, cancellationToken);
                 }
             }
             return set.ToList();
@@ -516,51 +556,44 @@ public sealed class ScanOrchestrator : IDisposable
 
         await Parallel.ForEachAsync(uncachedFiles, parallelOpts, async (file, ct) =>
         {
-            var prevPriority = Thread.CurrentThread.Priority;
-            if (lowCpu)
+            batchYaraMap.TryGetValue(file, out var yaraHits);
+            var r = await ScanFileAsync(
+                file,
+                forceDeepScan,
+                clamdUp,
+                precomputedYaraHits: yaraHits,
+                skipIndividualYara: usedBatchYara,
+                quickScanMode: quickScanMode,
+                cancellationToken: ct);
+            reports.Add(r);
+
+            int curScanned = Interlocked.Increment(ref scanned);
+            if (r.ThreatLevel >= ThreatLevel.Medium)
             {
-                try { Thread.CurrentThread.Priority = ThreadPriority.BelowNormal; } catch { }
+                Interlocked.Increment(ref threats);
+                onThreatFound?.Invoke(r);
             }
 
-            try
+            if (curScanned % 4 == 0 || curScanned == total || r.ThreatLevel >= ThreatLevel.Medium)
             {
-                batchYaraMap.TryGetValue(file, out var yaraHits);
-                var r = await ScanFileAsync(
-                    file,
-                    forceDeepScan,
-                    clamdUp,
-                    precomputedYaraHits: yaraHits,
-                    skipIndividualYara: usedBatchYara,
-                    quickScanMode: quickScanMode,
-                    cancellationToken: ct);
-                reports.Add(r);
-
-                int curScanned = Interlocked.Increment(ref scanned);
-                if (r.ThreatLevel >= ThreatLevel.Medium)
+                onProgress?.Invoke(new ScanProgressInfo
                 {
-                    Interlocked.Increment(ref threats);
-                    onThreatFound?.Invoke(r);
-                }
-
-                if (curScanned % 4 == 0 || curScanned == total || r.ThreatLevel >= ThreatLevel.Medium)
-                {
-                    onProgress?.Invoke(new ScanProgressInfo
-                    {
-                        TotalFiles = total,
-                        ScannedFiles = curScanned,
-                        ThreatsFound = Volatile.Read(ref threats),
-                        CacheHits = Volatile.Read(ref cacheHits),
-                        CurrentFile = file
-                    });
-                }
+                    TotalFiles = total,
+                    ScannedFiles = curScanned,
+                    ThreatsFound = Volatile.Read(ref threats),
+                    CacheHits = Volatile.Read(ref cacheHits),
+                    CurrentFile = file
+                });
             }
-            finally
-            {
-                if (lowCpu)
-                {
-                    try { Thread.CurrentThread.Priority = prevPriority; } catch { }
-                }
-            }
+        });
+
+        onProgress?.Invoke(new ScanProgressInfo
+        {
+            TotalFiles = total,
+            ScannedFiles = total,
+            ThreatsFound = Volatile.Read(ref threats),
+            CacheHits = Volatile.Read(ref cacheHits),
+            CurrentFile = "掃描完成"
         });
 
         Cache.FlushIfDirty();
@@ -593,6 +626,7 @@ public sealed class ScanOrchestrator : IDisposable
         HashSet<string> output,
         int maxDepth,
         bool highRiskExtensionsOnly,
+        bool pruneDevDirs,
         CancellationToken ct)
     {
         var stack = new Stack<(string Dir, int Depth)>();
@@ -631,8 +665,25 @@ public sealed class ScanOrchestrator : IDisposable
             {
                 foreach (var sub in Directory.EnumerateDirectories(dir))
                 {
-                    var name = Path.GetFileName(sub);
-                    if (PrunedDevDirectoryNames.Contains(name)) continue;
+                    // Skip NTFS symlinks & directory junctions to avoid cycles or escaping into OS directories
+                    try
+                    {
+                        if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0)
+                        {
+                            continue;
+                        }
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    if (pruneDevDirs)
+                    {
+                        var name = Path.GetFileName(sub);
+                        if (PrunedDevDirectoryNames.Contains(name)) continue;
+                    }
+
                     stack.Push((sub, depth + 1));
                 }
             }
@@ -650,10 +701,13 @@ public sealed class ScanOrchestrator : IDisposable
             try
             {
                 string? path = TryGetProcessPath(proc.Id);
-                if (!string.IsNullOrWhiteSpace(path) &&
-                    !path.StartsWith(windowsDir, StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrWhiteSpace(path))
                 {
-                    paths.Add(path);
+                    var normalizedProcPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+                    if (!IsSameOrSubPath(normalizedProcPath, windowsDir))
+                    {
+                        paths.Add(path);
+                    }
                 }
             }
             catch { }

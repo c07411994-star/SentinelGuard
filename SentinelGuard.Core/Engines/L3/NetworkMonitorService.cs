@@ -41,9 +41,10 @@ public sealed class NetworkMonitorService : IDisposable
 
     private static readonly HashSet<string> ProtectedSystemExecutables = new(StringComparer.OrdinalIgnoreCase)
     {
-        "svchost.exe", "lsass.exe", "csrss.exe", "services.exe", "wininit.exe",
-        "winlogon.exe", "explorer.exe", "msmpeng.exe", "nissrv.exe",
-        "sentinelguard.exe", "clamd.exe", "freshclam.exe", "yr.exe"
+        "svchost.exe", "lsass.exe", "lsaiso.exe", "csrss.exe", "services.exe", "wininit.exe",
+        "winlogon.exe", "smss.exe", "dwm.exe", "explorer.exe", "msmpeng.exe", "nissrv.exe",
+        "securityhealthservice.exe", "sentinelguard.exe", "sentinelguard.ui.exe",
+        "clamd.exe", "freshclam.exe", "yr.exe"
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
@@ -52,6 +53,7 @@ public sealed class NetworkMonitorService : IDisposable
     private readonly string _cachedBlocklistFile;
     private readonly string _firewallRulesFile;
     private readonly object _fwLock = new();
+    private readonly object _stateLock = new();
     private readonly ConcurrentDictionary<string, string> _maliciousIps = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTime> _alertedKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<int, (string Name, string Path, DateTime CachedAt)> _procCache = new();
@@ -70,6 +72,7 @@ public sealed class NetworkMonitorService : IDisposable
 
     public NetworkMonitorService(string seedBlocklistFile, string appDataDirectory)
     {
+        Directory.CreateDirectory(appDataDirectory);
         _seedBlocklistFile = seedBlocklistFile;
         _cachedBlocklistFile = Path.Combine(appDataDirectory, "network_blocklist.txt");
         _firewallRulesFile = Path.Combine(appDataDirectory, "firewall_rules.json");
@@ -78,10 +81,14 @@ public sealed class NetworkMonitorService : IDisposable
 
     public void Start()
     {
-        if (IsRunning) return;
-        IsRunning = true;
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
+        CancellationToken ct;
+        lock (_stateLock)
+        {
+            if (IsRunning) return;
+            IsRunning = true;
+            _cts = new CancellationTokenSource();
+            ct = _cts.Token;
+        }
 
         _ = Task.Run(async () =>
         {
@@ -124,18 +131,24 @@ public sealed class NetworkMonitorService : IDisposable
 
     public void Stop()
     {
-        IsRunning = false;
-        try
+        CancellationTokenSource? cts;
+        lock (_stateLock)
         {
-            _cts?.Cancel();
-            _cts?.Dispose();
+            IsRunning = false;
+            cts = _cts;
             _cts = null;
         }
-        catch { }
+
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
     }
 
     public List<OutboundConnectionInfo> CaptureOutboundSnapshot()
     {
+        PruneTransientCaches();
         var raw = GetActiveTcpConnections();
         var list = new List<OutboundConnectionInfo>(raw.Count);
 
@@ -267,6 +280,7 @@ public sealed class NetworkMonitorService : IDisposable
             return (false, $"無法連線至外部惡意 IP 情報源，目前繼續使用離線名單（共 {_maliciousIps.Count:N0} 筆）。");
         }
 
+        string? tmpFile = null;
         try
         {
             var sb = new StringBuilder();
@@ -276,7 +290,13 @@ public sealed class NetworkMonitorService : IDisposable
                 sb.AppendLine($"{kv.Key} # {kv.Value}");
                 _maliciousIps[kv.Key] = kv.Value;
             }
-            await File.WriteAllTextAsync(_cachedBlocklistFile, sb.ToString(), Encoding.UTF8, cancellationToken);
+
+            var dir = Path.GetDirectoryName(_cachedBlocklistFile);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            tmpFile = $"{_cachedBlocklistFile}.{Guid.NewGuid():N}.tmp";
+            await File.WriteAllTextAsync(tmpFile, sb.ToString(), Encoding.UTF8, cancellationToken);
+            File.Move(tmpFile, _cachedBlocklistFile, overwrite: true);
+            tmpFile = null;
             LastFeedUpdateUtc = DateTime.UtcNow;
 
             var msg = $"惡意 IP 情報更新完成（成功同步 {succeededFeeds} 個公開情報源，現有 {_maliciousIps.Count:N0} 筆惡意 C2 IP）。";
@@ -286,6 +306,13 @@ public sealed class NetworkMonitorService : IDisposable
         catch (Exception ex)
         {
             return (false, $"寫入惡意 IP 名單快取失敗: {ex.Message}");
+        }
+        finally
+        {
+            if (tmpFile is not null)
+            {
+                try { File.Delete(tmpFile); } catch { }
+            }
         }
     }
 
@@ -299,24 +326,27 @@ public sealed class NetworkMonitorService : IDisposable
 
     public (bool Success, string Message) BlockRemoteIp(string remoteIp)
     {
-        if (!IPAddress.TryParse(remoteIp, out var ip) ||
-            ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
-            IsLocalOrPrivateIp(remoteIp))
+        if (!TryParseStrictIPv4(remoteIp, out var normalizedIp) || IsLocalOrPrivateIp(normalizedIp))
         {
             return (false, "無效或不允許封鎖的內網／本機 IP 位址。");
         }
 
-        var ruleName = $"SentinelGuard Block IP {remoteIp}";
-        var args = $"advfirewall firewall add rule name=\"{ruleName}\" dir=out action=block remoteip={remoteIp} enable=yes";
-        var (ok, msg) = RunNetshElevated(args, $"已透過 Windows 防火牆封鎖遠端 IP：{remoteIp}");
+        var ruleName = $"SentinelGuard Block IP {normalizedIp}";
+        if (HasFirewallRuleRecord(ruleName))
+        {
+            return (false, $"遠端 IP {normalizedIp} 已在防火牆封鎖清單中，無需重複建立。");
+        }
+
+        var args = $"advfirewall firewall add rule name=\"{ruleName}\" dir=out action=block remoteip={normalizedIp} enable=yes";
+        var (ok, msg) = RunNetshElevated(args, $"已透過 Windows 防火牆封鎖遠端 IP：{normalizedIp}");
         if (ok)
         {
             UpsertFirewallRuleRecord(new FirewallRuleRecord
             {
                 RuleName = ruleName,
                 RuleType = "封鎖遠端 IP",
-                Target = remoteIp,
-                DisplayName = remoteIp,
+                Target = normalizedIp,
+                DisplayName = normalizedIp,
                 CreatedAtUtc = DateTime.UtcNow
             });
             LogMessage?.Invoke(msg);
@@ -331,15 +361,36 @@ public sealed class NetworkMonitorService : IDisposable
             return (false, "找不到指定的執行檔路徑，無法建立程式聯網封鎖規則。");
         }
 
-        var fullPath = Path.GetFullPath(executablePath);
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(executablePath);
+        }
+        catch
+        {
+            return (false, "無效的執行檔路徑格式。");
+        }
+
+        if (ContainsUnsafeNetshChars(fullPath))
+        {
+            return (false, "執行檔路徑包含不安全的控制字元或引號，已中止建立防火牆規則。");
+        }
+
         var fileName = Path.GetFileName(fullPath);
-        if (ProtectedSystemExecutables.Contains(fileName))
+        var selfPath = Environment.ProcessPath;
+        if (ProtectedSystemExecutables.Contains(fileName) ||
+            (!string.IsNullOrEmpty(selfPath) && fullPath.Equals(Path.GetFullPath(selfPath), StringComparison.OrdinalIgnoreCase)))
         {
             return (false, $"安全護欄攔截：禁止封鎖系統關鍵核心或防毒主程式 ({fileName})，避免造成系統斷網。");
         }
 
         var shortHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fullPath.ToLowerInvariant())))[..6];
         var ruleName = $"SentinelGuard Block App {fileName} [{shortHash}]";
+        if (HasFirewallRuleRecord(ruleName))
+        {
+            return (false, $"程式 {fileName} 已在防火牆封鎖清單中，無需重複建立。");
+        }
+
         var args = $"advfirewall firewall add rule name=\"{ruleName}\" dir=out action=block program=\"{fullPath}\" enable=yes";
         var (ok, msg) = RunNetshElevated(args, $"已禁止程式對外聯網：{fileName}");
         if (ok)
@@ -359,9 +410,18 @@ public sealed class NetworkMonitorService : IDisposable
 
     public (bool Success, string Message) UnblockFirewallRule(string ruleName)
     {
-        if (string.IsNullOrWhiteSpace(ruleName) || !ruleName.StartsWith("SentinelGuard Block ", StringComparison.Ordinal))
+        if (!IsValidManagedRuleName(ruleName))
         {
-            return (false, "僅允許解除由 SentinelGuard 建立的防火牆封鎖規則。");
+            return (false, "僅允許解除由 SentinelGuard 建立的合法防火牆封鎖規則。");
+        }
+
+        // Check without UAC whether the OS firewall rule still exists; if deleted externally, clean stale local record
+        if (CheckFirewallRuleExistsNonElevated(ruleName) == false)
+        {
+            RemoveFirewallRuleRecord(ruleName);
+            var cleanMsg = $"該規則已不存在於 Windows 防火牆，已同步移除紀錄：{ruleName}";
+            LogMessage?.Invoke(cleanMsg);
+            return (true, cleanMsg);
         }
 
         var args = $"advfirewall firewall delete rule name=\"{ruleName}\"";
@@ -372,6 +432,102 @@ public sealed class NetworkMonitorService : IDisposable
             LogMessage?.Invoke(msg);
         }
         return (ok, msg);
+    }
+
+    private static bool TryParseStrictIPv4(string? input, out string normalizedIp)
+    {
+        normalizedIp = string.Empty;
+        if (string.IsNullOrWhiteSpace(input)) return false;
+
+        string trimmed = input.Trim();
+        // Reject integer-encoded IPv4 (e.g., "134744072") or shorthand ("1.2.3") — require 4 dotted decimal octets
+        var parts = trimmed.Split('.');
+        if (parts.Length != 4) return false;
+        foreach (var part in parts)
+        {
+            if (part.Length == 0 || part.Length > 3) return false;
+            if (!byte.TryParse(part, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
+            {
+                return false;
+            }
+            if (part.Length > 1 && part[0] == '0') return false; // Reject octal-like leading zeros
+        }
+
+        if (!IPAddress.TryParse(trimmed, out var ip) || ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+
+        normalizedIp = ip.ToString();
+        return true;
+    }
+
+    private static bool ContainsUnsafeNetshChars(string value)
+    {
+        foreach (char c in value)
+        {
+            if (char.IsControl(c) || c is '"' or '&' or '|' or ';' or '<' or '>' or '^')
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsValidManagedRuleName(string? ruleName)
+    {
+        if (string.IsNullOrWhiteSpace(ruleName) || ruleName.Length > 200) return false;
+        if (!ruleName.StartsWith("SentinelGuard Block ", StringComparison.Ordinal)) return false;
+        if (ruleName.Length == "SentinelGuard Block ".Length) return false;
+        return !ContainsUnsafeNetshChars(ruleName);
+    }
+
+    private static bool? CheckFirewallRuleExistsNonElevated(string ruleName)
+    {
+        try
+        {
+            using var proc = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = "netsh.exe",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            proc.StartInfo.ArgumentList.Add("advfirewall");
+            proc.StartInfo.ArgumentList.Add("firewall");
+            proc.StartInfo.ArgumentList.Add("show");
+            proc.StartInfo.ArgumentList.Add("rule");
+            proc.StartInfo.ArgumentList.Add($"name={ruleName}");
+
+            proc.Start();
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(5000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return null;
+            }
+            _ = stdoutTask.GetAwaiter().GetResult();
+            _ = stderrTask.GetAwaiter().GetResult();
+            return proc.ExitCode == 0;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private bool HasFirewallRuleRecord(string ruleName)
+    {
+        lock (_fwLock)
+        {
+            var list = LoadFirewallRulesUnsafe();
+            return list.Any(r => r.RuleName.Equals(ruleName, StringComparison.OrdinalIgnoreCase));
+        }
     }
 
     private static (bool Success, string Message) RunNetshElevated(string arguments, string successMessage)
@@ -392,7 +548,11 @@ public sealed class NetworkMonitorService : IDisposable
                 return (false, "無法啟動 Windows 防火牆設定程式。");
             }
 
-            proc.WaitForExit(15_000);
+            if (!proc.WaitForExit(15_000))
+            {
+                return (false, "Windows 防火牆規則操作逾時，請稍後再試。");
+            }
+
             return proc.ExitCode == 0
                 ? (true, successMessage)
                 : (false, $"Windows 防火牆規則操作未完成（ExitCode={proc.ExitCode}）。");
@@ -444,11 +604,50 @@ public sealed class NetworkMonitorService : IDisposable
 
     private void SaveFirewallRulesUnsafe(List<FirewallRuleRecord> list)
     {
+        string? tmp = null;
         try
         {
-            File.WriteAllText(_firewallRulesFile, JsonSerializer.Serialize(list, JsonOpts));
+            var dir = Path.GetDirectoryName(_firewallRulesFile);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            tmp = $"{_firewallRulesFile}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(list, JsonOpts));
+            File.Move(tmp, _firewallRulesFile, overwrite: true);
+            tmp = null;
         }
         catch { }
+        finally
+        {
+            if (tmp is not null)
+            {
+                try { File.Delete(tmp); } catch { }
+            }
+        }
+    }
+
+    private void PruneTransientCaches()
+    {
+        var now = DateTime.UtcNow;
+        if (_procCache.Count > 128)
+        {
+            foreach (var kv in _procCache)
+            {
+                if ((now - kv.Value.CachedAt).TotalSeconds > 60)
+                {
+                    _procCache.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+
+        if (_alertedKeys.Count > 128)
+        {
+            foreach (var kv in _alertedKeys)
+            {
+                if ((now - kv.Value).TotalMinutes > 10)
+                {
+                    _alertedKeys.TryRemove(kv.Key, out _);
+                }
+            }
+        }
     }
 
     private void RefreshSnapshotSafe()
@@ -581,6 +780,7 @@ public sealed class NetworkMonitorService : IDisposable
         var b = ip.GetAddressBytes();
         if (b.Length != 4) return true;
         if (b[0] == 0 || b[0] == 10 || b[0] == 127) return true;
+        if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true; // RFC 6598 CGNAT
         if (b[0] == 169 && b[1] == 254) return true;
         if (b[0] == 192 && b[1] == 168) return true;
         if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
@@ -592,6 +792,7 @@ public sealed class NetworkMonitorService : IDisposable
 
     private static List<RawTcpRow> GetActiveTcpConnections()
     {
+        const uint ERROR_INSUFFICIENT_BUFFER = 122;
         var results = new List<RawTcpRow>();
         int bufferSize = 0;
 
@@ -599,33 +800,49 @@ public sealed class NetworkMonitorService : IDisposable
         _ = GetExtendedTcpTable(IntPtr.Zero, ref bufferSize, true, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
         if (bufferSize <= 0) return results;
 
-        IntPtr tcpTablePtr = Marshal.AllocHGlobal(bufferSize);
-        try
+        int rowSize = Marshal.SizeOf<MIB_TCPROW_OWNER_PID>();
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            uint ret = GetExtendedTcpTable(tcpTablePtr, ref bufferSize, true, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-            if (ret != 0) return results;
-
-            int numEntries = Marshal.ReadInt32(tcpTablePtr);
-            IntPtr rowPtr = IntPtr.Add(tcpTablePtr, 4);
-            int rowSize = Marshal.SizeOf<MIB_TCPROW_OWNER_PID>();
-
-            for (int i = 0; i < numEntries; i++)
+            int allocSize = bufferSize + 2048; // Safety headroom for newly opened sockets
+            int querySize = allocSize;
+            IntPtr tcpTablePtr = Marshal.AllocHGlobal(allocSize);
+            try
             {
-                var row = Marshal.PtrToStructure<MIB_TCPROW_OWNER_PID>(rowPtr);
-                rowPtr = IntPtr.Add(rowPtr, rowSize);
+                uint ret = GetExtendedTcpTable(tcpTablePtr, ref querySize, true, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+                if (ret == ERROR_INSUFFICIENT_BUFFER)
+                {
+                    bufferSize = Math.Max(querySize, allocSize);
+                    continue;
+                }
+                if (ret != 0) return results;
 
-                var localIp = new IPAddress(row.localAddr).ToString();
-                var remoteIp = new IPAddress(row.remoteAddr).ToString();
-                int localPort = ((row.localPort & 0xFF) << 8) | ((row.localPort >> 8) & 0xFF);
-                int remotePort = ((row.remotePort & 0xFF) << 8) | ((row.remotePort >> 8) & 0xFF);
-                string state = MapTcpState(row.state);
+                int numEntries = Marshal.ReadInt32(tcpTablePtr);
+                if (numEntries <= 0 || 4L + (long)numEntries * rowSize > allocSize)
+                {
+                    return results;
+                }
 
-                results.Add(new RawTcpRow((int)row.owningPid, localIp, localPort, remoteIp, remotePort, state));
+                IntPtr rowPtr = IntPtr.Add(tcpTablePtr, 4);
+                for (int i = 0; i < numEntries; i++)
+                {
+                    var row = Marshal.PtrToStructure<MIB_TCPROW_OWNER_PID>(rowPtr);
+                    rowPtr = IntPtr.Add(rowPtr, rowSize);
+
+                    var localIp = new IPAddress(row.localAddr).ToString();
+                    var remoteIp = new IPAddress(row.remoteAddr).ToString();
+                    int localPort = ((row.localPort & 0xFF) << 8) | ((row.localPort >> 8) & 0xFF);
+                    int remotePort = ((row.remotePort & 0xFF) << 8) | ((row.remotePort >> 8) & 0xFF);
+                    string state = MapTcpState(row.state);
+
+                    results.Add(new RawTcpRow((int)row.owningPid, localIp, localPort, remoteIp, remotePort, state));
+                }
+
+                return results;
             }
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(tcpTablePtr);
+            finally
+            {
+                Marshal.FreeHGlobal(tcpTablePtr);
+            }
         }
 
         return results;

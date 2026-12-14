@@ -5,7 +5,7 @@ using System.Windows.Interop;
 namespace SentinelGuard.UI;
 
 /// <summary>
-/// Applies Windows 10/11 native immersive dark title bar matched to SentinelGuard's #11141B chrome.
+/// Applies Windows 10/11 native immersive dark title bar matched to SentinelGuard's #101319 chrome.
 /// </summary>
 public static class WindowThemeHelper
 {
@@ -27,12 +27,12 @@ public static class WindowThemeHelper
                 DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref useDark, sizeof(int));
             }
 
-            // COLORREF 0x00BBGGRR -> #11141B => R=0x11, G=0x14, B=0x1B => 0x001B1411
-            int captionColor = 0x001B1411;
+            // COLORREF 0x00BBGGRR -> #101319 (matches BgSidebar) => R=0x10, G=0x13, B=0x19 => 0x00191310
+            int captionColor = 0x00191310;
             DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref captionColor, sizeof(int));
 
-            // Subtle border #232836 => 0x00362823
-            int borderColor = 0x00362823;
+            // Subtle border #222735 (matches BorderHairline) => R=0x22, G=0x27, B=0x35 => 0x00352722
+            int borderColor = 0x00352722;
             DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
         }
         catch { }

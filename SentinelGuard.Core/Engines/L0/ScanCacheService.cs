@@ -24,9 +24,14 @@ public sealed class ScanCacheService : IDisposable
         public long CachedAtUtcTicks { get; set; }
     }
 
+    private const int MaxEntries = 50_000;
+    private static readonly TimeSpan EntryTtl = TimeSpan.FromDays(7);
+
     private readonly ConcurrentDictionary<string, CacheEntry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _saveLock = new();
-    private volatile bool _dirty;
+    private long _writeVersion;
+    private long _flushedVersion;
+    private int _disposed;
     private readonly Timer _flushTimer;
 
     public string DatabasePath { get; }
@@ -36,13 +41,24 @@ public sealed class ScanCacheService : IDisposable
         Directory.CreateDirectory(dataDirectory);
         DatabasePath = Path.Combine(dataDirectory, "scan_cache.json");
         LoadFromDisk();
-        _flushTimer = new Timer(_ => FlushIfDirty(), null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+        _flushTimer = new Timer(_ =>
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                FlushIfDirty();
+            }
+        }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
     }
 
     public bool TryGetCachedCleanReport(string filePath, long fileSize, long lastWriteUtcTicks, out FileScanReport? report)
     {
         report = null;
-        if (!_entries.TryGetValue(filePath, out var entry))
+        if (string.IsNullOrWhiteSpace(filePath) || fileSize < 0)
+        {
+            return false;
+        }
+
+        if (!_entries.TryGetValue(filePath, out var entry) || entry is null)
         {
             return false;
         }
@@ -52,9 +68,10 @@ public sealed class ScanCacheService : IDisposable
             return false;
         }
 
-        var cachedAt = new DateTime(entry.CachedAtUtcTicks, DateTimeKind.Utc);
-        if ((DateTime.UtcNow - cachedAt).TotalDays > 7)
+        if (!IsValidAndFresh(entry.CachedAtUtcTicks, DateTime.UtcNow))
         {
+            _entries.TryRemove(filePath, out _);
+            Interlocked.Increment(ref _writeVersion);
             return false;
         }
 
@@ -62,10 +79,10 @@ public sealed class ScanCacheService : IDisposable
         {
             FilePath = filePath,
             FileSize = fileSize,
-            Sha256 = entry.Sha256,
+            Sha256 = entry.Sha256 ?? string.Empty,
             IsSigned = entry.IsSigned,
             IsSignatureValid = entry.IsSignatureValid,
-            SignerName = entry.SignerName,
+            SignerName = entry.SignerName ?? string.Empty,
             Entropy = entry.Entropy,
             RiskScore = entry.RiskScore,
             ThreatLevel = (ThreatLevel)entry.ThreatLevel,
@@ -77,7 +94,10 @@ public sealed class ScanCacheService : IDisposable
 
     public void UpsertCleanReport(FileScanReport report, long lastWriteUtcTicks)
     {
-        if (report.ThreatLevel != ThreatLevel.Clean || !string.IsNullOrEmpty(report.ErrorMessage))
+        if (report is null ||
+            string.IsNullOrWhiteSpace(report.FilePath) ||
+            report.ThreatLevel != ThreatLevel.Clean ||
+            !string.IsNullOrEmpty(report.ErrorMessage))
         {
             return;
         }
@@ -86,7 +106,7 @@ public sealed class ScanCacheService : IDisposable
         {
             FileSize = report.FileSize,
             LastWriteUtcTicks = lastWriteUtcTicks,
-            Sha256 = report.Sha256,
+            Sha256 = report.Sha256 ?? string.Empty,
             IsSigned = report.IsSigned,
             IsSignatureValid = report.IsSignatureValid,
             SignerName = report.SignerName ?? string.Empty,
@@ -95,7 +115,7 @@ public sealed class ScanCacheService : IDisposable
             ThreatLevel = (int)report.ThreatLevel,
             CachedAtUtcTicks = DateTime.UtcNow.Ticks
         };
-        _dirty = true;
+        Interlocked.Increment(ref _writeVersion);
     }
 
     public long GetEntryCount() => _entries.Count;
@@ -103,7 +123,7 @@ public sealed class ScanCacheService : IDisposable
     public void Clear()
     {
         _entries.Clear();
-        _dirty = true;
+        Interlocked.Increment(ref _writeVersion);
         FlushIfDirty();
     }
 
@@ -113,43 +133,128 @@ public sealed class ScanCacheService : IDisposable
         try
         {
             var json = File.ReadAllText(DatabasePath);
-            var map = JsonSerializer.Deserialize<Dictionary<string, CacheEntry>>(json);
+            var map = JsonSerializer.Deserialize<Dictionary<string, CacheEntry?>>(json);
             if (map is null) return;
+
+            var nowUtc = DateTime.UtcNow;
+            bool pruned = false;
             foreach (var kv in map)
             {
+                if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value is null || kv.Value.ThreatLevel != 0)
+                {
+                    pruned = true;
+                    continue;
+                }
+                if (!IsValidAndFresh(kv.Value.CachedAtUtcTicks, nowUtc))
+                {
+                    pruned = true;
+                    continue;
+                }
                 _entries[kv.Key] = kv.Value;
+            }
+
+            if (pruned)
+            {
+                Interlocked.Increment(ref _writeVersion);
             }
         }
         catch
         {
             // Ignore corrupted cache file and rebuild cleanly
+            _entries.Clear();
         }
     }
 
     public void FlushIfDirty()
     {
-        if (!_dirty) return;
+        if (Interlocked.Read(ref _writeVersion) == Interlocked.Read(ref _flushedVersion))
+        {
+            return;
+        }
+
         lock (_saveLock)
         {
-            if (!_dirty) return;
+            long targetVersion = Interlocked.Read(ref _writeVersion);
+            if (targetVersion == Interlocked.Read(ref _flushedVersion))
+            {
+                return;
+            }
+
+            string? tmpPath = null;
             try
             {
+                PruneExpiredAndBounded();
+
                 var snapshot = new Dictionary<string, CacheEntry>(_entries, StringComparer.OrdinalIgnoreCase);
-                var tmpPath = DatabasePath + ".tmp";
+                var dir = Path.GetDirectoryName(DatabasePath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                tmpPath = $"{DatabasePath}.{Guid.NewGuid():N}.tmp";
                 var json = JsonSerializer.Serialize(snapshot);
                 File.WriteAllText(tmpPath, json);
                 File.Move(tmpPath, DatabasePath, overwrite: true);
-                _dirty = false;
+                tmpPath = null;
+
+                Interlocked.Exchange(ref _flushedVersion, targetVersion);
             }
             catch
             {
                 // Non-fatal
             }
+            finally
+            {
+                if (tmpPath is not null)
+                {
+                    try { File.Delete(tmpPath); } catch { }
+                }
+            }
         }
+    }
+
+    private void PruneExpiredAndBounded()
+    {
+        var nowUtc = DateTime.UtcNow;
+        foreach (var kv in _entries)
+        {
+            if (kv.Value is null || !IsValidAndFresh(kv.Value.CachedAtUtcTicks, nowUtc))
+            {
+                _entries.TryRemove(kv.Key, out _);
+            }
+        }
+
+        int overflow = _entries.Count - MaxEntries;
+        if (overflow > 0)
+        {
+            var oldestKeys = _entries
+                .OrderBy(kv => kv.Value.CachedAtUtcTicks)
+                .Take(overflow)
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var key in oldestKeys)
+            {
+                _entries.TryRemove(key, out _);
+            }
+        }
+    }
+
+    private static bool IsValidAndFresh(long ticks, DateTime nowUtc)
+    {
+        if (ticks < DateTime.MinValue.Ticks || ticks > DateTime.MaxValue.Ticks)
+        {
+            return false;
+        }
+
+        var cachedAt = new DateTime(ticks, DateTimeKind.Utc);
+        var age = nowUtc - cachedAt;
+        return age <= EntryTtl && age >= TimeSpan.FromHours(-1);
     }
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _flushTimer.Dispose();
         FlushIfDirty();
     }

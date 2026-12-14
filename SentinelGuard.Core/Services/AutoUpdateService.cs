@@ -9,10 +9,12 @@ public sealed class AutoUpdateService : IDisposable
 {
     private readonly ScanOrchestrator _orchestrator;
     private readonly SemaphoreSlim _updateLock = new(1, 1);
+    private readonly object _stateLock = new();
     private CancellationTokenSource? _cts;
+    private int _disposed;
 
     public bool IsRunning { get; private set; }
-    public bool IsUpdatingNow => _updateLock.CurrentCount == 0;
+    public bool IsUpdatingNow => Volatile.Read(ref _disposed) == 0 && _updateLock.CurrentCount == 0;
 
     public event Action<string>? OutputLine;
     public event Action<bool, string>? UpdateCompleted;
@@ -24,10 +26,14 @@ public sealed class AutoUpdateService : IDisposable
 
     public void Start()
     {
-        if (IsRunning) return;
-        IsRunning = true;
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
+        CancellationToken ct;
+        lock (_stateLock)
+        {
+            if (IsRunning || Volatile.Read(ref _disposed) != 0) return;
+            IsRunning = true;
+            _cts = new CancellationTokenSource();
+            ct = _cts.Token;
+        }
 
         _ = Task.Run(async () =>
         {
@@ -58,18 +64,20 @@ public sealed class AutoUpdateService : IDisposable
                             if (!await _orchestrator.ClamAv.PingClamdAsync(host, port, ct))
                             {
                                 OutputLine?.Invoke("[常駐模式] 偵測到 ClamAV 病毒庫，自動啟動 clamd 常駐引擎...");
-                                await _orchestrator.ClamAv.StartClamdAsync(port, line => OutputLine?.Invoke(line), ct);
-                                UpdateCompleted?.Invoke(true, "已啟動 ClamAV 記憶體常駐引擎。");
+                                var (startOk, startMsg) = await _orchestrator.ClamAv.StartClamdAsync(port, line => OutputLine?.Invoke(line), ct);
+                                UpdateCompleted?.Invoke(startOk, startMsg);
                             }
                         }
                     }
 
                     // 2. Idle Auto-Sleep: if user is in Low-RAM mode (AutoStartClamdAfterUpdate == false),
-                    // automatically stop managed clamd after ClamdIdleSleepMinutes of inactivity to free ~1 GB RAM!
+                    // automatically stop managed clamd after ClamdIdleSleepMinutes of inactivity to free ~1 GB RAM,
+                    // NEVER interrupting an in-progress scan!
                     int sleepMins = _orchestrator.Settings.Current.ClamdIdleSleepMinutes;
                     if (!_orchestrator.Settings.Current.AutoStartClamdAfterUpdate &&
                         sleepMins > 0 &&
                         _orchestrator.ClamAv.IsManagedClamdRunning &&
+                        !_orchestrator.ClamAv.IsClamdBusy &&
                         (DateTime.UtcNow - _orchestrator.ClamAv.LastClamdActivityUtc).TotalMinutes >= sleepMins)
                     {
                         _orchestrator.ClamAv.StopManagedClamd();
@@ -90,14 +98,19 @@ public sealed class AutoUpdateService : IDisposable
 
     public void Stop()
     {
-        IsRunning = false;
-        try
+        CancellationTokenSource? cts;
+        lock (_stateLock)
         {
-            _cts?.Cancel();
-            _cts?.Dispose();
+            IsRunning = false;
+            cts = _cts;
             _cts = null;
         }
-        catch { }
+
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
     }
 
     public bool IsUpdateDue()
@@ -117,13 +130,17 @@ public sealed class AutoUpdateService : IDisposable
             try
             {
                 var dbDir = _orchestrator.ClamAv.DatabaseDirectory;
-                var newestDbTime = Directory.GetFiles(dbDir, "*.c?d")
-                    .Select(File.GetLastWriteTimeUtc)
-                    .DefaultIfEmpty(DateTime.MinValue)
-                    .Max();
-                if (newestDbTime != DateTime.MinValue)
+                if (Directory.Exists(dbDir))
                 {
-                    last = newestDbTime;
+                    var newestDbTime = Directory.GetFiles(dbDir, "*.cvd")
+                        .Concat(Directory.GetFiles(dbDir, "*.cld"))
+                        .Select(File.GetLastWriteTimeUtc)
+                        .DefaultIfEmpty(DateTime.MinValue)
+                        .Max();
+                    if (newestDbTime != DateTime.MinValue)
+                    {
+                        last = newestDbTime;
+                    }
                 }
             }
             catch { }
@@ -135,7 +152,22 @@ public sealed class AutoUpdateService : IDisposable
 
     public async Task<(bool Success, string Message)> RunUpdateNowAsync(bool silentMode = false, CancellationToken cancellationToken = default)
     {
-        if (!await _updateLock.WaitAsync(0, cancellationToken))
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return (false, "更新服務已關閉。");
+        }
+
+        bool lockAcquired = false;
+        try
+        {
+            lockAcquired = await _updateLock.WaitAsync(0, cancellationToken);
+        }
+        catch (ObjectDisposedException)
+        {
+            return (false, "更新服務已關閉。");
+        }
+
+        if (!lockAcquired)
         {
             return (false, "病毒庫更新已在背景執行中，請稍候。");
         }
@@ -174,7 +206,7 @@ public sealed class AutoUpdateService : IDisposable
                 else if (_orchestrator.Settings.Current.AutoStartClamdAfterUpdate)
                 {
                     OutputLine?.Invoke("[自動更新] 病毒庫就緒，正在自動啟動 clamd 記憶體常駐引擎...");
-                    var (startOk, startMsg) = await _orchestrator.ClamAv.StartClamdAsync(
+                    var (_, startMsg) = await _orchestrator.ClamAv.StartClamdAsync(
                         port,
                         line => OutputLine?.Invoke(line),
                         cancellationToken);
@@ -214,13 +246,14 @@ public sealed class AutoUpdateService : IDisposable
         }
         finally
         {
-            _updateLock.Release();
+            try { _updateLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Stop();
-        _updateLock.Dispose();
+        try { _updateLock.Dispose(); } catch { }
     }
 }

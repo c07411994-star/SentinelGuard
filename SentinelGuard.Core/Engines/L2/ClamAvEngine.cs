@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net.Sockets;
@@ -15,14 +16,39 @@ namespace SentinelGuard.Core.Engines.L2;
 /// </summary>
 public sealed class ClamAvEngine
 {
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
     private readonly string _workDir;
     private readonly string _databaseDir;
+    private readonly object _procLock = new();
+    private readonly object _configLock = new();
+    private readonly SemaphoreSlim _startStopLock = new(1, 1);
     private Process? _managedClamdProcess;
-    private DateTime _lastClamdActivityUtc = DateTime.UtcNow;
+    private long _lastClamdActivityUtcTicks = DateTime.UtcNow.Ticks;
+    private int _activeClamdScans;
+    private int _configuredPort = 3310;
 
-    public bool IsManagedClamdRunning => _managedClamdProcess is not null && !_managedClamdProcess.HasExited;
-    public DateTime LastClamdActivityUtc => _lastClamdActivityUtc;
-    public void TouchClamdActivity() => _lastClamdActivityUtc = DateTime.UtcNow;
+    public bool IsManagedClamdRunning
+    {
+        get
+        {
+            lock (_procLock)
+            {
+                try
+                {
+                    return _managedClamdProcess is not null && !_managedClamdProcess.HasExited;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    public bool IsClamdBusy => Volatile.Read(ref _activeClamdScans) > 0;
+    public DateTime LastClamdActivityUtc => new(Interlocked.Read(ref _lastClamdActivityUtcTicks), DateTimeKind.Utc);
+    public void TouchClamdActivity() => Interlocked.Exchange(ref _lastClamdActivityUtcTicks, DateTime.UtcNow.Ticks);
 
     public string? ClamAvDirectory { get; private set; }
     public string? ClamdPath => ClamAvDirectory is null ? null : Path.Combine(ClamAvDirectory, "clamd.exe");
@@ -68,9 +94,19 @@ public sealed class ClamAvEngine
                 }
             };
             proc.Start();
-            var output = proc.StandardOutput.ReadToEnd().Trim();
-            proc.WaitForExit(4000);
-            Version = string.IsNullOrWhiteSpace(output) ? "ClamAV" : output;
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(4000))
+            {
+                TryKillProcess(proc);
+                Version = "ClamAV";
+            }
+            else
+            {
+                var output = stdoutTask.GetAwaiter().GetResult().Trim();
+                _ = stderrTask.GetAwaiter().GetResult();
+                Version = string.IsNullOrWhiteSpace(output) ? "ClamAV" : output;
+            }
         }
         catch
         {
@@ -87,7 +123,10 @@ public sealed class ClamAvEngine
 
     public void EnsurePortableConfigs(int port = 3310)
     {
-        // Always write clean user-writable configs in %LocalAppData%\SentinelGuard\clamav
+        int safePort = port is >= 1 and <= 65535 ? port : 3310;
+        _configuredPort = safePort;
+
+        // Always write clean user-writable configs in %LocalAppData%\SentinelGuard\clamav (UTF-8 without BOM for Unicode paths)
         var dbEscaped = _databaseDir.Replace("\\", "/");
         var logFile = Path.Combine(_workDir, "clamd.log").Replace("\\", "/");
         var updateLog = Path.Combine(_workDir, "freshclam.log").Replace("\\", "/");
@@ -103,14 +142,35 @@ public sealed class ClamAvEngine
             DatabaseDirectory "{dbEscaped}"
             LogFile "{logFile}"
             LogTime yes
-            TCPSocket {port}
+            TCPSocket {safePort}
             TCPAddr 127.0.0.1
             MaxThreads 8
             StreamMaxLength 100M
             """;
 
-        File.WriteAllText(FreshClamConfigPath, freshClamConf, Encoding.ASCII);
-        File.WriteAllText(ClamdConfigPath, clamdConf, Encoding.ASCII);
+        lock (_configLock)
+        {
+            Directory.CreateDirectory(_workDir);
+            WriteFileAtomically(FreshClamConfigPath, freshClamConf);
+            WriteFileAtomically(ClamdConfigPath, clamdConf);
+        }
+    }
+
+    private static void WriteFileAtomically(string path, string content)
+    {
+        var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(tmp, content, Utf8NoBom);
+            File.Move(tmp, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmp))
+            {
+                try { File.Delete(tmp); } catch { }
+            }
+        }
     }
 
     public async Task<bool> PingClamdAsync(string host = "127.0.0.1", int port = 3310, CancellationToken cancellationToken = default)
@@ -144,11 +204,12 @@ public sealed class ClamAvEngine
             return (false, "找不到 freshclam.exe，請先安裝 ClamAV。");
         }
 
-        EnsurePortableConfigs();
+        EnsurePortableConfigs(_configuredPort);
 
+        Process? proc = null;
         try
         {
-            using var proc = new Process
+            proc = new Process
             {
                 StartInfo = new ProcessStartInfo
                 {
@@ -163,12 +224,13 @@ public sealed class ClamAvEngine
             proc.StartInfo.ArgumentList.Add("--config-file");
             proc.StartInfo.ArgumentList.Add(FreshClamConfigPath);
 
+            var sbLock = new object();
             var sb = new StringBuilder();
             proc.OutputDataReceived += (_, e) =>
             {
                 if (e.Data is not null)
                 {
-                    sb.AppendLine(e.Data);
+                    lock (sbLock) { sb.AppendLine(e.Data); }
                     onOutput?.Invoke(e.Data);
                 }
             };
@@ -176,7 +238,7 @@ public sealed class ClamAvEngine
             {
                 if (e.Data is not null)
                 {
-                    sb.AppendLine(e.Data);
+                    lock (sbLock) { sb.AppendLine(e.Data); }
                     onOutput?.Invoke(e.Data);
                 }
             };
@@ -187,12 +249,24 @@ public sealed class ClamAvEngine
             proc.BeginErrorReadLine();
             await proc.WaitForExitAsync(cancellationToken);
 
-            bool ok = proc.ExitCode == 0 || HasVirusDatabase();
-            return (ok, ok ? "ClamAV 病毒碼更新完成！" : $"freshclam 結束碼 {proc.ExitCode}: {sb}");
+            // ExitCode 0 = updated or already up-to-date. Do NOT mask errors just because an old DB exists!
+            bool ok = proc.ExitCode == 0;
+            string details;
+            lock (sbLock) { details = sb.ToString(); }
+            return (ok, ok ? "ClamAV 病毒碼更新完成！" : $"freshclam 結束碼 {proc.ExitCode}: {details}");
+        }
+        catch (OperationCanceledException)
+        {
+            if (proc is not null) TryKillProcess(proc);
+            throw;
         }
         catch (Exception ex)
         {
             return (false, $"更新失敗: {ex.Message}");
+        }
+        finally
+        {
+            proc?.Dispose();
         }
     }
 
@@ -222,85 +296,133 @@ public sealed class ClamAvEngine
 
     public async Task<(bool Success, string Message)> StartClamdAsync(int port = 3310, Action<string>? onOutput = null, CancellationToken cancellationToken = default)
     {
-        if (await PingClamdAsync("127.0.0.1", port, cancellationToken))
-        {
-            return (true, "clamd 常駐引擎已在執行中。");
-        }
-
-        if (!IsInstalled || string.IsNullOrEmpty(ClamdPath))
-        {
-            return (false, "找不到 clamd.exe，請先安裝 ClamAV。");
-        }
-
-        if (!HasVirusDatabase())
-        {
-            return (false, "尚未下載病毒碼資料庫，請先點擊「更新 ClamAV 病毒庫 (freshclam)」。");
-        }
-
-        EnsurePortableConfigs(port);
-
+        await _startStopLock.WaitAsync(cancellationToken);
         try
         {
-            var proc = new Process
+            if (await PingClamdAsync("127.0.0.1", port, cancellationToken))
             {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = ClamdPath,
-                    WorkingDirectory = _workDir,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
-            };
-            proc.StartInfo.ArgumentList.Add("--config-file");
-            proc.StartInfo.ArgumentList.Add(ClamdConfigPath);
-
-            proc.OutputDataReceived += (_, e) => { if (e.Data is not null) onOutput?.Invoke(e.Data); };
-            proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) onOutput?.Invoke(e.Data); };
-
-            proc.Start();
-            try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
-            _managedClamdProcess = proc;
-            _lastClamdActivityUtc = DateTime.UtcNow;
-
-            onOutput?.Invoke("正在啟動 clamd 並載入病毒碼至記憶體（首次約需 10–25 秒）...");
-
-            // Poll until PONG or process exit (up to 45s)
-            for (int i = 0; i < 45; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (proc.HasExited)
-                {
-                    return (false, $"clamd 意外結束（ExitCode={proc.ExitCode}），請檢查 {_workDir}\\clamd.log");
-                }
-                if (await PingClamdAsync("127.0.0.1", port, cancellationToken))
-                {
-                    onOutput?.Invoke("clamd 常駐引擎啟動成功，已就緒！");
-                    return (true, "clamd 常駐引擎已啟動（記憶體常駐高速模式）。");
-                }
-                await Task.Delay(1000, cancellationToken);
+                TouchClamdActivity();
+                return (true, "clamd 常駐引擎已在執行中。");
             }
 
-            return (false, "等待 clamd 啟動逾時，可能仍在載入病毒碼中。");
+            if (!IsInstalled || string.IsNullOrEmpty(ClamdPath))
+            {
+                return (false, "找不到 clamd.exe，請先安裝 ClamAV。");
+            }
+
+            if (!HasVirusDatabase())
+            {
+                return (false, "尚未下載病毒碼資料庫，請先點擊「更新 ClamAV 病毒庫 (freshclam)」。");
+            }
+
+            // Clean up any stale exited handle before spawning a new daemon
+            StopManagedClamdInternal();
+            EnsurePortableConfigs(port);
+
+            Process? proc = null;
+            try
+            {
+                proc = new Process
+                {
+                    StartInfo = new ProcessStartInfo
+                    {
+                        FileName = ClamdPath,
+                        WorkingDirectory = _workDir,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    }
+                };
+                proc.StartInfo.ArgumentList.Add("--config-file");
+                proc.StartInfo.ArgumentList.Add(ClamdConfigPath);
+
+                proc.OutputDataReceived += (_, e) => { if (e.Data is not null) onOutput?.Invoke(e.Data); };
+                proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) onOutput?.Invoke(e.Data); };
+
+                proc.Start();
+                try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+
+                lock (_procLock)
+                {
+                    _managedClamdProcess = proc;
+                }
+                TouchClamdActivity();
+
+                onOutput?.Invoke("正在啟動 clamd 並載入病毒碼至記憶體（首次約需 10–25 秒）...");
+
+                // Poll until PONG or process exit (up to 45s)
+                for (int i = 0; i < 45; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (proc.HasExited)
+                    {
+                        int exitCode = proc.ExitCode;
+                        StopManagedClamdInternal();
+                        return (false, $"clamd 意外結束（ExitCode={exitCode}），請檢查 {_workDir}\\clamd.log");
+                    }
+                    if (await PingClamdAsync("127.0.0.1", port, cancellationToken))
+                    {
+                        TouchClamdActivity();
+                        onOutput?.Invoke("clamd 常駐引擎啟動成功，已就緒！");
+                        return (true, "clamd 常駐引擎已啟動（記憶體常駐高速模式）。");
+                    }
+                    await Task.Delay(1000, cancellationToken);
+                }
+
+                return (false, "等待 clamd 啟動逾時，可能仍在載入病毒碼中。");
+            }
+            catch (OperationCanceledException)
+            {
+                StopManagedClamdInternal();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                StopManagedClamdInternal();
+                return (false, $"啟動 clamd 失敗: {ex.Message}");
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            return (false, $"啟動 clamd 失敗: {ex.Message}");
+            _startStopLock.Release();
         }
     }
 
     public void StopManagedClamd()
     {
+        StopManagedClamdInternal();
+    }
+
+    private void StopManagedClamdInternal()
+    {
+        Process? proc;
+        lock (_procLock)
+        {
+            proc = _managedClamdProcess;
+            _managedClamdProcess = null;
+        }
+
+        if (proc is null) return;
         try
         {
-            if (_managedClamdProcess is not null && !_managedClamdProcess.HasExited)
+            TryKillProcess(proc);
+        }
+        finally
+        {
+            try { proc.Dispose(); } catch { }
+        }
+    }
+
+    private static void TryKillProcess(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
             {
-                _managedClamdProcess.Kill(entireProcessTree: true);
-                _managedClamdProcess.Dispose();
-                _managedClamdProcess = null;
+                proc.Kill(entireProcessTree: true);
             }
         }
         catch { }
@@ -312,8 +434,11 @@ public sealed class ClamAvEngine
         int port = 3310,
         CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(filePath)) return null;
-        _lastClamdActivityUtc = DateTime.UtcNow;
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return null;
+
+        Interlocked.Increment(ref _activeClamdScans);
+        TouchClamdActivity();
+        byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(64 * 1024);
 
         try
         {
@@ -326,13 +451,12 @@ public sealed class ClamAvEngine
             var header = Encoding.ASCII.GetBytes("zINSTREAM\0");
             await netStream.WriteAsync(header, timeoutCts.Token);
 
-            byte[] chunkBuf = new byte[64 * 1024];
             byte[] lenPrefix = new byte[4];
 
             await using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 64 * 1024, true))
             {
                 int bytesRead;
-                while ((bytesRead = await fs.ReadAsync(chunkBuf, timeoutCts.Token)) > 0)
+                while ((bytesRead = await fs.ReadAsync(chunkBuf.AsMemory(0, 64 * 1024), timeoutCts.Token)) > 0)
                 {
                     BinaryPrimitives.WriteUInt32BigEndian(lenPrefix, (uint)bytesRead);
                     await netStream.WriteAsync(lenPrefix, timeoutCts.Token);
@@ -345,17 +469,33 @@ public sealed class ClamAvEngine
             await netStream.WriteAsync(lenPrefix, timeoutCts.Token);
             await netStream.FlushAsync(timeoutCts.Token);
 
+            // Read full null-terminated response (handling TCP fragmentation)
             var respBuf = new byte[1024];
-            int respLen = await netStream.ReadAsync(respBuf, timeoutCts.Token);
-            var response = Encoding.ASCII.GetString(respBuf, 0, respLen).TrimEnd('\0', '\r', '\n');
+            int totalRead = 0;
+            while (totalRead < respBuf.Length)
+            {
+                int n = await netStream.ReadAsync(respBuf.AsMemory(totalRead, respBuf.Length - totalRead), timeoutCts.Token);
+                if (n <= 0) break;
+                int prevLen = totalRead;
+                totalRead += n;
+                if (Array.IndexOf(respBuf, (byte)0, prevLen, n) >= 0) break;
+            }
+
+            var response = Encoding.ASCII.GetString(respBuf, 0, totalRead).TrimEnd('\0', '\r', '\n').Trim();
 
             // Format: "stream: OK" or "stream: <SignatureName> FOUND"
             if (response.EndsWith("FOUND", StringComparison.OrdinalIgnoreCase))
             {
-                var sig = response
-                    .Replace("stream:", "", StringComparison.OrdinalIgnoreCase)
-                    .Replace("FOUND", "", StringComparison.OrdinalIgnoreCase)
-                    .Trim();
+                var sig = response;
+                if (sig.StartsWith("stream:", StringComparison.OrdinalIgnoreCase))
+                {
+                    sig = sig["stream:".Length..].Trim();
+                }
+                if (sig.EndsWith("FOUND", StringComparison.OrdinalIgnoreCase))
+                {
+                    sig = sig[..^"FOUND".Length].Trim();
+                }
+                if (string.IsNullOrWhiteSpace(sig)) sig = "ClamAV.Signature";
 
                 return new EvidenceItem
                 {
@@ -368,9 +508,19 @@ public sealed class ClamAvEngine
                 };
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch
         {
             // clamd unreachable or stream error
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunkBuf);
+            TouchClamdActivity();
+            Interlocked.Decrement(ref _activeClamdScans);
         }
 
         return null;
@@ -378,14 +528,15 @@ public sealed class ClamAvEngine
 
     public async Task<EvidenceItem?> ScanFileViaClamScanFallbackAsync(string filePath, CancellationToken cancellationToken = default)
     {
-        if (!IsInstalled || !HasVirusDatabase() || string.IsNullOrEmpty(ClamScanPath) || !File.Exists(filePath))
+        if (!IsInstalled || !HasVirusDatabase() || string.IsNullOrEmpty(ClamScanPath) || string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
             return null;
         }
 
+        Process? proc = null;
         try
         {
-            using var proc = new Process
+            proc = new Process
             {
                 StartInfo = new ProcessStartInfo
                 {
@@ -403,15 +554,24 @@ public sealed class ClamAvEngine
             proc.StartInfo.ArgumentList.Add(filePath);
 
             proc.Start();
-            string stdout = await proc.StandardOutput.ReadToEndAsync(cancellationToken);
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
             await proc.WaitForExitAsync(cancellationToken);
+            string stdout = await stdoutTask;
+            _ = await stderrTask;
 
             if (proc.ExitCode == 1 && stdout.Contains("FOUND", StringComparison.OrdinalIgnoreCase))
             {
-                var colonIdx = stdout.LastIndexOf(':');
+                var line = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                    .FirstOrDefault(l => l.Contains("FOUND", StringComparison.OrdinalIgnoreCase)) ?? stdout;
+                var colonIdx = line.LastIndexOf(':');
                 var sig = colonIdx >= 0
-                    ? stdout[(colonIdx + 1)..].Replace("FOUND", "", StringComparison.OrdinalIgnoreCase).Trim()
+                    ? line[(colonIdx + 1)..].Trim()
                     : "ClamAV.Signature";
+                if (sig.EndsWith("FOUND", StringComparison.OrdinalIgnoreCase))
+                {
+                    sig = sig[..^"FOUND".Length].Trim();
+                }
 
                 return new EvidenceItem
                 {
@@ -424,7 +584,16 @@ public sealed class ClamAvEngine
                 };
             }
         }
+        catch (OperationCanceledException)
+        {
+            if (proc is not null) TryKillProcess(proc);
+            throw;
+        }
         catch { }
+        finally
+        {
+            proc?.Dispose();
+        }
 
         return null;
     }

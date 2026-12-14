@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text.Json;
 using SentinelGuard.Core.Models;
@@ -7,11 +8,12 @@ namespace SentinelGuard.Core.Services;
 /// <summary>
 /// AES-256 Encrypted Quarantine Vault.
 /// Neutralizes suspicious files by encrypting them into inert .sgq blobs,
-/// deleting the original file, and storing full forensic metadata for safe restoration.
+/// deleting the original file, and storing full forensic metadata for safe integrity-verified restoration.
 /// </summary>
 public sealed class QuarantineService
 {
     private readonly string _vaultDir;
+    private readonly string _vaultDirFullWithSep;
     private readonly string _indexFile;
     private readonly object _lock = new();
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
@@ -20,7 +22,8 @@ public sealed class QuarantineService
 
     public QuarantineService(string appDataDirectory)
     {
-        _vaultDir = Path.Combine(appDataDirectory, "Quarantine");
+        _vaultDir = Path.GetFullPath(Path.Combine(appDataDirectory, "Quarantine"));
+        _vaultDirFullWithSep = Path.TrimEndingDirectorySeparator(_vaultDir) + Path.DirectorySeparatorChar;
         _indexFile = Path.Combine(_vaultDir, "vault_index.json");
         Directory.CreateDirectory(_vaultDir);
     }
@@ -35,49 +38,92 @@ public sealed class QuarantineService
 
     public (bool Success, string Message, QuarantineRecord? Record) QuarantineFile(FileScanReport report)
     {
-        if (!File.Exists(report.FilePath))
+        if (report is null || string.IsNullOrWhiteSpace(report.FilePath) || !File.Exists(report.FilePath))
         {
             return (false, "找不到要隔離的目標檔案（可能已遭移動或由其他防毒處理）。", null);
         }
 
+        string fullSourcePath;
         try
         {
-            var id = Guid.NewGuid().ToString("N");
-            var vaultBlobPath = Path.Combine(_vaultDir, $"{id}.sgq");
+            fullSourcePath = Path.GetFullPath(report.FilePath);
+        }
+        catch
+        {
+            return (false, "目標檔案路徑無效。", null);
+        }
 
+        if (IsPathInsideVault(fullSourcePath))
+        {
+            return (false, "目標檔案已位於隔離保險庫內，無需重複隔離。", null);
+        }
+
+        var selfPath = Environment.ProcessPath;
+        if (!string.IsNullOrEmpty(selfPath) &&
+            fullSourcePath.Equals(Path.GetFullPath(selfPath), StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, "安全護欄攔截：禁止隔離 SentinelGuard 自身執行檔。", null);
+        }
+
+        var id = Guid.NewGuid().ToString("N");
+        var vaultBlobPath = Path.Combine(_vaultDir, $"{id}.sgq");
+        bool committed = false;
+
+        try
+        {
+            Directory.CreateDirectory(_vaultDir);
             byte[] key = RandomNumberGenerator.GetBytes(32); // AES-256
             byte[] iv = RandomNumberGenerator.GetBytes(16);
+            string computedSha256;
+            long encryptedSourceSize = 0;
 
-            using (var aes = Aes.Create())
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            try
             {
+                using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                using var aes = Aes.Create();
                 aes.Key = key;
                 aes.IV = iv;
                 aes.Mode = CipherMode.CBC;
                 aes.Padding = PaddingMode.PKCS7;
 
-                using var src = new FileStream(report.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var src = new FileStream(fullSourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 using var dst = new FileStream(vaultBlobPath, FileMode.Create, FileAccess.Write, FileShare.None);
                 using var crypto = new CryptoStream(dst, aes.CreateEncryptor(), CryptoStreamMode.Write);
-                src.CopyTo(crypto);
+
+                int read;
+                while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    hasher.AppendData(buffer, 0, read);
+                    crypto.Write(buffer, 0, read);
+                    encryptedSourceSize += read;
+                }
+                crypto.FlushFinalBlock();
+                computedSha256 = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
             }
 
             // Remove read-only flag if present, then delete original file
             try
             {
-                File.SetAttributes(report.FilePath, FileAttributes.Normal);
+                File.SetAttributes(fullSourcePath, FileAttributes.Normal);
             }
             catch { }
 
-            File.Delete(report.FilePath);
+            File.Delete(fullSourcePath);
 
+            var sha256ToStore = !string.IsNullOrWhiteSpace(report.Sha256) ? report.Sha256 : computedSha256;
             var record = new QuarantineRecord
             {
                 Id = id,
-                OriginalPath = report.FilePath,
-                OriginalFileName = report.FileName,
+                OriginalPath = fullSourcePath,
+                OriginalFileName = string.IsNullOrWhiteSpace(report.FileName) ? Path.GetFileName(fullSourcePath) : report.FileName,
                 VaultFilePath = vaultBlobPath,
-                Sha256 = report.Sha256,
-                OriginalSize = report.FileSize,
+                Sha256 = sha256ToStore,
+                OriginalSize = encryptedSourceSize > 0 ? encryptedSourceSize : report.FileSize,
                 RiskScore = report.RiskScore,
                 ThreatLevel = report.ThreatLevel,
                 DetectionSummary = report.Summary,
@@ -92,13 +138,19 @@ public sealed class QuarantineService
                 var list = LoadIndexUnsafe();
                 list.Insert(0, record);
                 SaveIndexUnsafe(list);
+                committed = true;
             }
 
+            report.Sha256 = sha256ToStore;
             report.Quarantined = true;
             return (true, $"已加密隔離至保險庫: {record.OriginalFileName}", record);
         }
         catch (Exception ex)
         {
+            if (!committed && File.Exists(vaultBlobPath))
+            {
+                try { File.Delete(vaultBlobPath); } catch { }
+            }
             return (false, $"隔離失敗: {ex.Message}", null);
         }
     }
@@ -114,51 +166,105 @@ public sealed class QuarantineService
                 return (false, "找不到指定的隔離紀錄。");
             }
 
-            if (!File.Exists(record.VaultFilePath))
+            if (!IsPathInsideVault(record.VaultFilePath) || !File.Exists(record.VaultFilePath))
             {
-                return (false, "隔離加密檔遺失，無法還原。");
+                return (false, "隔離加密檔遺失或路徑異常，無法還原。");
             }
 
-            var targetPath = string.IsNullOrWhiteSpace(overrideDestination) ? record.OriginalPath : overrideDestination;
-            var targetDir = Path.GetDirectoryName(targetPath);
+            string requestedTarget = string.IsNullOrWhiteSpace(overrideDestination) ? record.OriginalPath : overrideDestination;
+            if (string.IsNullOrWhiteSpace(requestedTarget))
+            {
+                return (false, "還原目標路徑無效。");
+            }
+
+            string actualTargetPath;
+            bool allowOverwrite = !string.IsNullOrWhiteSpace(overrideDestination);
+            try
+            {
+                actualTargetPath = Path.GetFullPath(requestedTarget);
+                if (!allowOverwrite && File.Exists(actualTargetPath))
+                {
+                    actualTargetPath = ResolveNonCollidingPath(actualTargetPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                return (false, $"還原目標路徑無效: {ex.Message}");
+            }
+
+            var targetDir = Path.GetDirectoryName(actualTargetPath);
             if (!string.IsNullOrEmpty(targetDir))
             {
                 Directory.CreateDirectory(targetDir);
             }
 
+            string tempRestorePath = Path.Combine(_vaultDir, $".restore_{Guid.NewGuid():N}.tmp");
             try
             {
-                using var aes = Aes.Create();
-                aes.Key = Convert.FromBase64String(record.KeyBase64);
-                aes.IV = Convert.FromBase64String(record.IvBase64);
-                aes.Mode = CipherMode.CBC;
-                aes.Padding = PaddingMode.PKCS7;
-
-                using (var src = new FileStream(record.VaultFilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (var crypto = new CryptoStream(src, aes.CreateDecryptor(), CryptoStreamMode.Read))
-                using (var dst = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                byte[] key = Convert.FromBase64String(record.KeyBase64 ?? string.Empty);
+                byte[] iv = Convert.FromBase64String(record.IvBase64 ?? string.Empty);
+                if (key.Length != 32 || iv.Length != 16)
                 {
-                    crypto.CopyTo(dst);
+                    return (false, "隔離紀錄金鑰格式損毀，無法安全解密。");
                 }
 
-                // Verify integrity if SHA-256 was recorded
-                if (!string.IsNullOrEmpty(record.Sha256))
+                string restoredHash;
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+                try
                 {
-                    using var checkStream = File.OpenRead(targetPath);
-                    var restoredHash = Convert.ToHexString(SHA256.HashData(checkStream)).ToLowerInvariant();
-                    if (!restoredHash.Equals(record.Sha256, StringComparison.OrdinalIgnoreCase))
+                    using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    using var aes = Aes.Create();
+                    aes.Key = key;
+                    aes.IV = iv;
+                    aes.Mode = CipherMode.CBC;
+                    aes.Padding = PaddingMode.PKCS7;
+
+                    using var src = new FileStream(record.VaultFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    using var crypto = new CryptoStream(src, aes.CreateDecryptor(), CryptoStreamMode.Read);
+                    using var dst = new FileStream(tempRestorePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+
+                    int read;
+                    while ((read = crypto.Read(buffer, 0, buffer.Length)) > 0)
                     {
-                        return (false, "檔案已還原但雜湊值不符，請確認檔案完整性。");
+                        hasher.AppendData(buffer, 0, read);
+                        dst.Write(buffer, 0, read);
                     }
+                    restoredHash = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
 
-                File.Delete(record.VaultFilePath);
+                // Verify integrity BEFORE touching the destination path
+                if (!string.IsNullOrWhiteSpace(record.Sha256) &&
+                    !restoredHash.Equals(record.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDeleteFile(tempRestorePath);
+                    return (false, "安全攔截：隔離檔雜湊值不符，疑似遭竄改或損毀，已中止還原。");
+                }
+
+                File.Move(tempRestorePath, actualTargetPath, overwrite: allowOverwrite);
+                tempRestorePath = string.Empty;
+
+                TryDeleteFile(record.VaultFilePath);
                 list.Remove(record);
                 SaveIndexUnsafe(list);
-                return (true, $"已安全還原至: {targetPath}");
+
+                bool renamedForConflict = !allowOverwrite &&
+                    !actualTargetPath.Equals(Path.GetFullPath(record.OriginalPath), StringComparison.OrdinalIgnoreCase);
+                return (true, renamedForConflict
+                    ? $"原路徑已有同名檔案，已安全還原至: {actualTargetPath}"
+                    : $"已安全還原至: {actualTargetPath}");
+            }
+            catch (CryptographicException)
+            {
+                TryDeleteFile(tempRestorePath);
+                return (false, "安全攔截：隔離檔解密失敗（可能已損毀或遭竄改），已中止還原。");
             }
             catch (Exception ex)
             {
+                TryDeleteFile(tempRestorePath);
                 return (false, $"還原失敗: {ex.Message}");
             }
         }
@@ -177,7 +283,7 @@ public sealed class QuarantineService
 
             try
             {
-                if (File.Exists(record.VaultFilePath))
+                if (IsPathInsideVault(record.VaultFilePath) && File.Exists(record.VaultFilePath))
                 {
                     File.Delete(record.VaultFilePath);
                 }
@@ -190,6 +296,46 @@ public sealed class QuarantineService
                 return (false, $"刪除失敗: {ex.Message}");
             }
         }
+    }
+
+    private bool IsPathInsideVault(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try
+        {
+            var full = Path.GetFullPath(path);
+            return full.StartsWith(_vaultDirFullWithSep, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string ResolveNonCollidingPath(string targetPath)
+    {
+        var dir = Path.GetDirectoryName(targetPath) ?? string.Empty;
+        var nameWithoutExt = Path.GetFileNameWithoutExtension(targetPath);
+        var ext = Path.GetExtension(targetPath);
+        for (int i = 1; i <= 1000; i++)
+        {
+            var candidate = Path.Combine(dir, $"{nameWithoutExt}_restored_{i}{ext}");
+            if (!File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+        return Path.Combine(dir, $"{nameWithoutExt}_restored_{Guid.NewGuid():N}{ext}");
+    }
+
+    private static void TryDeleteFile(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch { }
     }
 
     private List<QuarantineRecord> LoadIndexUnsafe()
@@ -208,7 +354,18 @@ public sealed class QuarantineService
 
     private void SaveIndexUnsafe(List<QuarantineRecord> records)
     {
+        Directory.CreateDirectory(_vaultDir);
         var json = JsonSerializer.Serialize(records, JsonOpts);
-        File.WriteAllText(_indexFile, json);
+        var tmpPath = $"{_indexFile}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllText(tmpPath, json);
+            File.Move(tmpPath, _indexFile, overwrite: true);
+            tmpPath = string.Empty;
+        }
+        finally
+        {
+            TryDeleteFile(tmpPath);
+        }
     }
 }

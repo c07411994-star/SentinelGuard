@@ -13,8 +13,9 @@ public static class EicarTestHelper
 {
     public static string CreateBenignHeuristicTestScript(string targetDirectory)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetDirectory);
         Directory.CreateDirectory(targetDirectory);
-        var path = Path.Combine(targetDirectory, $"sentinel_self_test_{DateTime.Now:HHmmss}.ps1");
+        var path = Path.Combine(targetDirectory, $"sentinel_self_test_{DateTime.Now:HHmmss_fff}_{Guid.NewGuid().ToString("N")[..4]}.ps1");
 
         // Completely benign commented PowerShell test file containing signature keywords
         // so L1 Script Heuristics + YARA-X detect it safely without executing anything.
@@ -36,8 +37,9 @@ public static class EicarTestHelper
 
     public static string CreateEicarTestFile(string targetDirectory)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetDirectory);
         Directory.CreateDirectory(targetDirectory);
-        var path = Path.Combine(targetDirectory, $"eicar_test_{DateTime.Now:HHmmss}.txt");
+        var path = Path.Combine(targetDirectory, $"eicar_test_{DateTime.Now:HHmmss_fff}_{Guid.NewGuid().ToString("N")[..4]}.txt");
         // Assembled dynamically at runtime so source/binary never stores literal EICAR
         string p1 = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$";
         string p2 = "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";

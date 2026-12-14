@@ -45,13 +45,18 @@ public sealed class PeHeuristicAnalyzer
     public (double Entropy, List<EvidenceItem> Evidences) Analyze(string filePath, bool isValidlySigned)
     {
         var evidences = new List<EvidenceItem>();
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return (0.0, evidences);
+        }
+
         var fileInfo = new FileInfo(filePath);
         if (!fileInfo.Exists || fileInfo.Length == 0)
         {
             return (0.0, evidences);
         }
 
-        // 1. Check double-extension masquerading (e.g., report.pdf.exe)
+        // 1. Check double-extension & Unicode RTLO masquerading (e.g., report.pdf.exe)
         CheckDoubleExtension(fileInfo.Name, evidences);
 
         // Rent bounded buffer (up to 4 MB) from ArrayPool to prevent .NET Large Object Heap (LOH) bloat
@@ -59,10 +64,20 @@ public sealed class PeHeuristicAnalyzer
         byte[] buffer = ArrayPool<byte>.Shared.Rent(maxRead);
         try
         {
-            int bytesRead;
+            int bytesRead = 0;
             using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
-                bytesRead = fs.Read(buffer, 0, maxRead);
+                while (bytesRead < maxRead)
+                {
+                    int n = fs.Read(buffer, bytesRead, maxRead - bytesRead);
+                    if (n <= 0) break;
+                    bytesRead += n;
+                }
+            }
+
+            if (bytesRead == 0)
+            {
+                return (0.0, evidences);
             }
 
             var span = buffer.AsSpan(0, bytesRead);
@@ -113,13 +128,27 @@ public sealed class PeHeuristicAnalyzer
 
     private static void CheckDoubleExtension(string fileName, List<EvidenceItem> evidences)
     {
+        // Detect Unicode Right-To-Left Override (RTLO) spoofing (e.g. invoice_\u202Efdp.exe)
+        if (fileName.Contains('\u202E') || fileName.Contains('\u202D') || fileName.Contains('\u2067'))
+        {
+            evidences.Add(new EvidenceItem
+            {
+                Layer = "L1-Heuristic",
+                Engine = "SentinelPE",
+                RuleName = "Unicode_RTLO_Masquerading",
+                Description = "檔名包含 Unicode 反向覆寫字元 (RTLO)，疑似刻意偽裝副檔名",
+                ScoreDelta = 70,
+                Details = "MITRE ATT&CK T1036.002 — Right-to-Left Override 檔名偽裝手法"
+            });
+        }
+
         var ext = Path.GetExtension(fileName);
         if (!ExecutableExtensions.Contains(ext) && !ScriptExtensions.Contains(ext))
         {
             return;
         }
 
-        var withoutLastExt = Path.GetFileNameWithoutExtension(fileName);
+        var withoutLastExt = Path.GetFileNameWithoutExtension(fileName).TrimEnd(' ', '.');
         foreach (var docExt in MasqueradeDocExtensions)
         {
             if (withoutLastExt.EndsWith(docExt, StringComparison.OrdinalIgnoreCase))
@@ -154,10 +183,11 @@ public sealed class PeHeuristicAnalyzer
             });
         }
 
-        // Parse PE header offset from e_lfanew (0x3C)
+        // Parse PE header offset from e_lfanew (0x3C) using 64-bit bounds checks to prevent integer overflow
         if (data.Length < 0x40) return;
-        int peOffset = BitConverter.ToInt32(data.Slice(0x3C, 4));
-        if (peOffset <= 0 || peOffset + 24 > data.Length) return;
+        long peOffsetL = BitConverter.ToInt32(data.Slice(0x3C, 4));
+        if (peOffsetL <= 0 || peOffsetL + 24L > data.Length) return;
+        int peOffset = (int)peOffsetL;
 
         // Verify "PE\0\0"
         if (data[peOffset] != 0x50 || data[peOffset + 1] != 0x45 || data[peOffset + 2] != 0 || data[peOffset + 3] != 0)
@@ -165,7 +195,8 @@ public sealed class PeHeuristicAnalyzer
 
         ushort numSections = BitConverter.ToUInt16(data.Slice(peOffset + 6, 2));
         ushort sizeOfOptionalHeader = BitConverter.ToUInt16(data.Slice(peOffset + 20, 2));
-        int sectionTableOffset = peOffset + 24 + sizeOfOptionalHeader;
+        long sectionTableOffset = peOffsetL + 24L + sizeOfOptionalHeader;
+        if (sectionTableOffset < 0 || sectionTableOffset >= data.Length) return;
 
         int rwxCount = 0;
         var matchedPackerSections = new List<string>();
@@ -173,8 +204,9 @@ public sealed class PeHeuristicAnalyzer
 
         for (int i = 0; i < numSections && i < 64; i++)
         {
-            int secOffset = sectionTableOffset + i * 40;
-            if (secOffset + 40 > data.Length) break;
+            long secOffsetL = sectionTableOffset + (long)i * 40L;
+            if (secOffsetL < 0 || secOffsetL + 40L > data.Length) break;
+            int secOffset = (int)secOffsetL;
 
             var nameBytes = data.Slice(secOffset, 8);
             string secName = Encoding.ASCII.GetString(nameBytes).TrimEnd('\0');
@@ -195,7 +227,7 @@ public sealed class PeHeuristicAnalyzer
                 matchedPackerSections.Add(secName);
             }
 
-            if (!isValidlySigned && rawSize > 4096 && rawPtr + rawSize <= data.Length)
+            if (!isValidlySigned && rawSize > 4096 && rawPtr < (uint)data.Length && (long)rawPtr + rawSize <= data.Length)
             {
                 double secEntropy = CalculateEntropy(data.Slice((int)rawPtr, (int)Math.Min(rawSize, 512 * 1024)));
                 if (secEntropy >= 7.5)
@@ -244,17 +276,15 @@ public sealed class PeHeuristicAnalyzer
             });
         }
 
-        // Scan ASCII strings in PE for suspicious API combinations (only flag unsigned binaries to avoid false positives on dev tools)
+        // Zero-allocation SIMD byte scan for suspicious API combinations (only flag unsigned binaries)
         if (!isValidlySigned)
         {
-            var asciiText = Encoding.Latin1.GetString(data);
-
             bool hasInjectionChain =
-                asciiText.Contains("VirtualAllocEx", StringComparison.Ordinal) &&
-                asciiText.Contains("WriteProcessMemory", StringComparison.Ordinal) &&
-                (asciiText.Contains("CreateRemoteThread", StringComparison.Ordinal) ||
-                 asciiText.Contains("NtUnmapViewOfSection", StringComparison.Ordinal) ||
-                 asciiText.Contains("QueueUserAPC", StringComparison.Ordinal));
+                data.IndexOf("VirtualAllocEx"u8) >= 0 &&
+                data.IndexOf("WriteProcessMemory"u8) >= 0 &&
+                (data.IndexOf("CreateRemoteThread"u8) >= 0 ||
+                 data.IndexOf("NtUnmapViewOfSection"u8) >= 0 ||
+                 data.IndexOf("QueueUserAPC"u8) >= 0);
 
             if (hasInjectionChain)
             {
@@ -270,9 +300,9 @@ public sealed class PeHeuristicAnalyzer
             }
 
             bool hasKeyloggerChain =
-                asciiText.Contains("SetWindowsHookEx", StringComparison.Ordinal) &&
-                asciiText.Contains("GetAsyncKeyState", StringComparison.Ordinal) &&
-                asciiText.Contains("GetForegroundWindow", StringComparison.Ordinal);
+                data.IndexOf("SetWindowsHookEx"u8) >= 0 &&
+                data.IndexOf("GetAsyncKeyState"u8) >= 0 &&
+                data.IndexOf("GetForegroundWindow"u8) >= 0;
 
             if (hasKeyloggerChain)
             {

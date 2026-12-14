@@ -25,6 +25,7 @@ public sealed class SysmonMonitorService : IDisposable
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
     private readonly SigmaRuleEngine _sigmaEngine;
+    private readonly object _stateLock = new();
     private IntPtr _evtSubscriptionHandle = IntPtr.Zero;
     private EvtSubscribeCallback? _callbackKeepAlive;
     private CancellationTokenSource? _pollCts;
@@ -76,44 +77,63 @@ public sealed class SysmonMonitorService : IDisposable
 
     public void Start()
     {
-        if (IsRunning) return;
-
-        var (installed, running) = CheckSysmonStatus();
-        if (installed && running && TryStartSysmonSubscription())
+        string mode;
+        lock (_stateLock)
         {
-            IsRunning = true;
-            ActiveMode = "Sysmon 核心事件串流 (wevtapi Event ID 1/10/13)";
-            StatusChanged?.Invoke(ActiveMode);
-            return;
+            if (IsRunning) return;
+
+            var (installed, running) = CheckSysmonStatus();
+            if (installed && running && TryStartSysmonSubscription())
+            {
+                IsRunning = true;
+                ActiveMode = "Sysmon 核心事件串流 (wevtapi Event ID 1/10/13)";
+                mode = ActiveMode;
+            }
+            else
+            {
+                StartNativeProcessMonitor();
+                IsRunning = true;
+                ActiveMode = "使用者層行程行為監控 (無須管理員 — 安裝 Sysmon 可升級核心級)";
+                mode = ActiveMode;
+            }
         }
 
-        StartNativeProcessMonitor();
-        IsRunning = true;
-        ActiveMode = "使用者層行程行為監控 (無須管理員 — 安裝 Sysmon 可升級核心級)";
-        StatusChanged?.Invoke(ActiveMode);
+        StatusChanged?.Invoke(mode);
     }
 
     public void Stop()
     {
-        IsRunning = false;
-        ActiveMode = "已停用";
-
-        if (_evtSubscriptionHandle != IntPtr.Zero)
+        IntPtr subHandle;
+        CancellationTokenSource? cts;
+        lock (_stateLock)
         {
-            try { EvtClose(_evtSubscriptionHandle); } catch { }
+            IsRunning = false;
+            ActiveMode = "已停用";
+            subHandle = _evtSubscriptionHandle;
             _evtSubscriptionHandle = IntPtr.Zero;
-            _callbackKeepAlive = null;
-        }
-
-        try
-        {
-            _pollCts?.Cancel();
-            _pollCts?.Dispose();
+            cts = _pollCts;
             _pollCts = null;
         }
-        catch { }
 
-        StatusChanged?.Invoke(ActiveMode);
+        if (subHandle != IntPtr.Zero)
+        {
+            try { EvtClose(subHandle); } catch { }
+            lock (_stateLock)
+            {
+                if (_evtSubscriptionHandle == IntPtr.Zero)
+                {
+                    _callbackKeepAlive = null;
+                }
+            }
+        }
+
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+
+        StatusChanged?.Invoke("已停用");
     }
 
     public List<BehaviorAlert> TriggerSimulatedAlert()
@@ -166,7 +186,7 @@ public sealed class SysmonMonitorService : IDisposable
 
     private uint OnSysmonCallback(int action, IntPtr userContext, IntPtr eventHandle)
     {
-        if (action != 1 || eventHandle == IntPtr.Zero) return 0; // EvtSubscribeActionDeliver = 1
+        if (!IsRunning || action != 1 || eventHandle == IntPtr.Zero) return 0; // EvtSubscribeActionDeliver = 1
 
         try
         {
@@ -276,7 +296,9 @@ public sealed class SysmonMonitorService : IDisposable
                         int pid = kv.Key;
                         var (exeName, parentPid) = kv.Value;
                         string fullPath = TryGetProcessImagePath(pid) ?? exeName;
-                        string parentName = current.TryGetValue(parentPid, out var pInfo) ? pInfo.ExeName : string.Empty;
+                        string parentName = current.TryGetValue(parentPid, out var pInfo)
+                            ? pInfo.ExeName
+                            : (known.TryGetValue(parentPid, out var prevParent) ? prevParent.ExeName : string.Empty);
 
                         var ev = new BehaviorEventData
                         {
