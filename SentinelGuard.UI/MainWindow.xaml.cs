@@ -61,6 +61,9 @@ public partial class MainWindow : Window
     private long _scanGeneration;
     private bool _isScanRunning;
     private AppUpdateCheckResult? _latestAppRelease;
+    private StagedAppUpdate? _stagedAppUpdate;
+    private int _stagingUpdateInFlight;
+    private int _applyingStagedUpdate;
     private bool _isExitingApplication;
     private bool _hasShownTrayHint;
     private bool _suppressToggleEvents;
@@ -179,14 +182,27 @@ public partial class MainWindow : Window
         LogActivity($"SentinelGuard v{ver} 已啟動，各項防護就緒。");
         await RefreshHealthStatusAsync();
 
-        if (_orchestrator.Settings.Current.AutoCheckAppUpdatesOnStartup)
+        if (_orchestrator.Settings.Current.AutoCheckAppUpdatesOnStartup ||
+            _orchestrator.Settings.Current.SilentAutoUpdateApp)
         {
-            _ = CheckAppUpdateSilentlyAsync(_lifecycleCts.Token);
+            _ = RunAppUpdateLoopAsync(_lifecycleCts.Token);
         }
 
         if (App.StartMinimizedToTray)
         {
             MinimizeToTray(showHint: false);
+        }
+
+        if (!string.IsNullOrWhiteSpace(App.UpdatedToVersion))
+        {
+            LogActivity($"[軟體更新] 已於背景自動靜默更新至 v{App.UpdatedToVersion}。");
+            _trayIcon.ShowNotification(
+                $"SentinelGuard 已自動更新至 v{App.UpdatedToVersion}",
+                "背景靜默升級完成，所有設定、離線規則與隔離庫皆已完整保留。");
+            if (IsVisible)
+            {
+                ShowToast($"已自動更新至 SentinelGuard v{App.UpdatedToVersion}。", ToastTone.Success);
+            }
         }
     }
 
@@ -221,6 +237,12 @@ public partial class MainWindow : Window
         _orchestrator.NetworkMonitor.LogMessage -= _networkLogHandler;
         _orchestrator.AutoUpdater.OutputLine -= _autoUpdateOutputHandler;
         _orchestrator.AutoUpdater.UpdateCompleted -= OnAutoUpdateCompleted;
+
+        if (Volatile.Read(ref _applyingStagedUpdate) == 0 && _stagedAppUpdate is not null)
+        {
+            AppUpdateService.CleanupStagedUpdate(_stagedAppUpdate);
+            _stagedAppUpdate = null;
+        }
 
         _trayIcon.Dispose();
         _orchestrator.Dispose();
@@ -306,6 +328,17 @@ public partial class MainWindow : Window
         Hide();
         ShowInTaskbar = false;
         TrimProcessMemory();
+
+        bool pendingSilentApply = _stagedAppUpdate is not null &&
+            !_isScanRunning &&
+            _orchestrator.Settings.Current.SilentAutoUpdateApp;
+
+        if (pendingSilentApply)
+        {
+            _ = ScheduleSilentApplyWhenIdleAsync(_lifecycleCts.Token);
+            return;
+        }
+
         if (showHint)
         {
             _hasShownTrayHint = true;
@@ -786,6 +819,11 @@ public partial class MainWindow : Window
                 SetScanBusy(false);
                 await RefreshHealthStatusAsync();
                 TrimProcessMemory();
+
+                if (!IsVisible && _stagedAppUpdate is not null && _orchestrator.Settings.Current.SilentAutoUpdateApp)
+                {
+                    _ = ScheduleSilentApplyWhenIdleAsync(_lifecycleCts.Token);
+                }
             }
         }
     }
@@ -1514,6 +1552,7 @@ public partial class MainWindow : Window
             OptAutoCheckAppUpdate.IsChecked = s.AutoCheckAppUpdatesOnStartup;
 
             OptMinimizeToTray.IsChecked = s.MinimizeToTrayOnClose;
+            OptSilentAutoUpdate.IsChecked = s.SilentAutoUpdateApp;
             OptAutoUpdateClam.IsChecked = s.AutoUpdateClamDbEnabled;
             TxtUpdateIntervalHours.Text = s.AutoUpdateIntervalHours.ToString();
             OptAutoStartClamd.IsChecked = s.AutoStartClamdAfterUpdate;
@@ -1554,6 +1593,7 @@ public partial class MainWindow : Window
         if (!IsLoaded || _suppressToggleEvents) return;
         var s = _orchestrator.Settings.Current;
         s.MinimizeToTrayOnClose = OptMinimizeToTray.IsChecked == true;
+        s.SilentAutoUpdateApp = OptSilentAutoUpdate.IsChecked == true;
         s.AutoUpdateClamDbEnabled = OptAutoUpdateClam.IsChecked == true;
         s.LowCpuModeEnabled = OptLowCpuMode.IsChecked == true;
         s.AutoStartClamdAfterUpdate = OptAutoStartClamd.IsChecked == true;
@@ -1564,6 +1604,11 @@ public partial class MainWindow : Window
         _orchestrator.Settings.Save();
         LogActivity("已即時儲存偏好設定。");
         ShowToast("偏好設定已儲存。", ToastTone.Success);
+
+        if (s.SilentAutoUpdateApp && _latestAppRelease is { IsUpdateAvailable: true } rel && _stagedAppUpdate is null)
+        {
+            _ = StageUpdateForSilentApplyAsync(rel, _lifecycleCts.Token);
+        }
     }
 
     private void BtnSaveSettings_Click(object sender, RoutedEventArgs e)
@@ -1584,6 +1629,7 @@ public partial class MainWindow : Window
         var s = _orchestrator.Settings.Current;
         s.GitHubUpdateRepo = repoInput;
         s.AutoCheckAppUpdatesOnStartup = OptAutoCheckAppUpdate.IsChecked == true;
+        s.SilentAutoUpdateApp = OptSilentAutoUpdate.IsChecked == true;
         s.MinimizeToTrayOnClose = OptMinimizeToTray.IsChecked == true;
         s.AutoUpdateClamDbEnabled = OptAutoUpdateClam.IsChecked == true;
         s.AutoUpdateIntervalHours = intervalHours;
@@ -1657,30 +1703,165 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task CheckAppUpdateSilentlyAsync(CancellationToken ct)
+    private async Task RunAppUpdateLoopAsync(CancellationToken ct)
     {
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(8), ct);
-            if (ct.IsCancellationRequested || _isExitingApplication) return;
+            while (!ct.IsCancellationRequested && !_isExitingApplication)
+            {
+                if (_orchestrator.Settings.Current.AutoCheckAppUpdatesOnStartup ||
+                    _orchestrator.Settings.Current.SilentAutoUpdateApp)
+                {
+                    await CheckAndMaybeStageAppUpdateAsync(ct);
+                }
 
+                await Task.Delay(TimeSpan.FromHours(6), ct);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
+    private async Task CheckAndMaybeStageAppUpdateAsync(CancellationToken ct)
+    {
+        try
+        {
             var check = await _orchestrator.AppUpdater.CheckForUpdatesAsync(_orchestrator.Settings.Current.GitHubUpdateRepo, ct);
-            if (ct.IsCancellationRequested || _isExitingApplication) return;
+            if (ct.IsCancellationRequested || _isExitingApplication || !check.Success) return;
+
+            bool silentEnabled = _orchestrator.Settings.Current.SilentAutoUpdateApp;
+            bool canAutoDownload = check.IsUpdateAvailable && !string.IsNullOrWhiteSpace(check.DownloadUrl);
 
             Dispatch(() =>
             {
                 _latestAppRelease = check;
-                AppUpdateStatusText.Text = check.StatusMessage;
-                BtnApplyAppUpdate.Visibility = (check.IsUpdateAvailable && !string.IsNullOrWhiteSpace(check.DownloadUrl))
-                    ? Visibility.Visible : Visibility.Collapsed;
-                if (check.IsUpdateAvailable)
+                if (_stagedAppUpdate is null || !_stagedAppUpdate.Version.Equals(check.LatestVersion, StringComparison.OrdinalIgnoreCase))
+                {
+                    AppUpdateStatusText.Text = check.StatusMessage;
+                    BtnApplyAppUpdate.Content = "立即更新";
+                }
+                BtnApplyAppUpdate.Visibility = canAutoDownload ? Visibility.Visible : Visibility.Collapsed;
+
+                if (check.IsUpdateAvailable && !silentEnabled)
                 {
                     LogActivity($"[軟體更新] {check.StatusMessage}");
                     _trayIcon.ShowNotification("發現 SentinelGuard 新版本", $"{check.StatusMessage}\n請至「設定」一鍵更新。");
                 }
             });
+
+            if (canAutoDownload && silentEnabled)
+            {
+                await StageUpdateForSilentApplyAsync(check, ct);
+            }
         }
+        catch (OperationCanceledException) { }
         catch { }
+    }
+
+    private async Task StageUpdateForSilentApplyAsync(AppUpdateCheckResult release, CancellationToken ct)
+    {
+        if (_stagedAppUpdate is not null &&
+            _stagedAppUpdate.Version.Equals(release.LatestVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            Dispatch(() =>
+            {
+                if (!IsVisible && !_isScanRunning)
+                {
+                    TryApplyStagedUpdate(relaunchMinimized: true, notifyUpdatedVersion: true);
+                }
+            });
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _stagingUpdateInFlight, 1) != 0) return;
+        try
+        {
+            Dispatch(() =>
+            {
+                LogActivity($"[靜默更新] 發現 v{release.LatestVersion}，正在背景下載並驗證 SHA-256...");
+                AppUpdateStatusText.Text = $"發現 v{release.LatestVersion}，正在背景靜默下載與驗證 SHA-256...";
+            });
+
+            var (ok, staged, msg) = await _orchestrator.AppUpdater.StageUpdateAsync(release, null, ct);
+            if (ct.IsCancellationRequested || _isExitingApplication)
+            {
+                AppUpdateService.CleanupStagedUpdate(staged);
+                return;
+            }
+
+            if (!ok || staged is null)
+            {
+                Dispatch(() =>
+                {
+                    LogActivity($"[靜默更新] {msg}");
+                    AppUpdateStatusText.Text = $"{release.StatusMessage}（背景預下載失敗，可改為手動點擊更新）";
+                });
+                return;
+            }
+
+            var oldStaged = Interlocked.Exchange(ref _stagedAppUpdate, staged);
+            AppUpdateService.CleanupStagedUpdate(oldStaged);
+
+            Dispatch(() =>
+            {
+                AppUpdateStatusText.Text = $"v{staged.Version} 已通過 SHA-256 驗證備妥，將於縮至系統匣閒置時無聲升級（或點擊立即套用）。";
+                BtnApplyAppUpdate.Content = "立即套用重啟";
+                BtnApplyAppUpdate.Visibility = Visibility.Visible;
+                LogActivity($"[靜默更新] v{staged.Version} 已通過 SHA-256 驗證並備妥。");
+
+                if (!IsVisible && !_isScanRunning && _orchestrator.Settings.Current.SilentAutoUpdateApp)
+                {
+                    TryApplyStagedUpdate(relaunchMinimized: true, notifyUpdatedVersion: true);
+                }
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _stagingUpdateInFlight, 0);
+        }
+    }
+
+    private async Task ScheduleSilentApplyWhenIdleAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            if (ct.IsCancellationRequested || _isExitingApplication) return;
+
+            Dispatch(() =>
+            {
+                if (!IsVisible && !_isScanRunning &&
+                    _stagedAppUpdate is not null &&
+                    _orchestrator.Settings.Current.SilentAutoUpdateApp)
+                {
+                    TryApplyStagedUpdate(relaunchMinimized: true, notifyUpdatedVersion: true);
+                }
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
+    private bool TryApplyStagedUpdate(bool relaunchMinimized, bool notifyUpdatedVersion)
+    {
+        var staged = _stagedAppUpdate;
+        if (staged is null) return false;
+        if (Interlocked.Exchange(ref _applyingStagedUpdate, 1) != 0) return false;
+
+        var (ok, msg) = _orchestrator.AppUpdater.LaunchStagedUpdate(staged, relaunchMinimized, notifyUpdatedVersion);
+        if (ok)
+        {
+            LogActivity($"[靜默更新] {msg}");
+            ExitApplicationCompletely();
+            return true;
+        }
+
+        Interlocked.Exchange(ref _applyingStagedUpdate, 0);
+        LogActivity($"[靜默更新] {msg}");
+        return false;
     }
 
     private async void BtnCheckAppUpdate_Click(object sender, RoutedEventArgs e)
@@ -1703,11 +1884,23 @@ public partial class MainWindow : Window
             AppUpdateStatusText.Text = $"正在檢查 GitHub ({repo}) 最新版本...";
             var check = await _orchestrator.AppUpdater.CheckForUpdatesAsync(repo, _lifecycleCts.Token);
             _latestAppRelease = check;
-            AppUpdateStatusText.Text = check.StatusMessage;
+            bool alreadyStaged = _stagedAppUpdate is not null &&
+                check.IsUpdateAvailable &&
+                _stagedAppUpdate.Version.Equals(check.LatestVersion, StringComparison.OrdinalIgnoreCase);
+
+            AppUpdateStatusText.Text = alreadyStaged
+                ? $"v{_stagedAppUpdate!.Version} 已於背景驗證備妥，可立即套用或待縮至系統匣自動升級。"
+                : check.StatusMessage;
+            BtnApplyAppUpdate.Content = alreadyStaged ? "立即套用重啟" : "立即更新";
             BtnApplyAppUpdate.Visibility = (check.IsUpdateAvailable && !string.IsNullOrWhiteSpace(check.DownloadUrl))
                 ? Visibility.Visible : Visibility.Collapsed;
             LogActivity($"[更新檢查] {check.StatusMessage}");
             ShowToast(check.StatusMessage, check.IsUpdateAvailable ? ToastTone.Info : ToastTone.Success);
+
+            if (check.IsUpdateAvailable && !alreadyStaged && _orchestrator.Settings.Current.SilentAutoUpdateApp)
+            {
+                _ = StageUpdateForSilentApplyAsync(check, _lifecycleCts.Token);
+            }
         }
         catch (Exception ex)
         {
@@ -1725,9 +1918,23 @@ public partial class MainWindow : Window
     {
         if (_latestAppRelease is null || !_latestAppRelease.IsUpdateAvailable) return;
 
-        if (MessageBox.Show(
-                $"準備下載並套用 SentinelGuard v{_latestAppRelease.LatestVersion}。\n通過 SHA-256 驗證後將自動重啟，所有設定與隔離庫皆會保留。",
-                "確認線上更新", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        bool alreadyStaged = _stagedAppUpdate is not null &&
+            _stagedAppUpdate.Version.Equals(_latestAppRelease.LatestVersion, StringComparison.OrdinalIgnoreCase);
+
+        var prompt = alreadyStaged
+            ? $"SentinelGuard v{_latestAppRelease.LatestVersion} 已於背景下載並通過 SHA-256 驗證。\n是否立即重啟套用更新？（所有設定與隔離庫皆會保留）"
+            : $"準備下載並套用 SentinelGuard v{_latestAppRelease.LatestVersion}。\n通過 SHA-256 驗證後將自動重啟，所有設定與隔離庫皆會保留。";
+
+        if (MessageBox.Show(prompt, "確認線上更新", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+
+        if (alreadyStaged)
+        {
+            if (!TryApplyStagedUpdate(relaunchMinimized: false, notifyUpdatedVersion: false))
+            {
+                ShowToast("暫存更新檔已失效，請重新點擊檢查更新。", ToastTone.Warning);
+            }
+            return;
+        }
 
         BtnCheckAppUpdate.IsEnabled = false;
         BtnApplyAppUpdate.IsEnabled = false;

@@ -206,6 +206,7 @@ public sealed class AppSettings
     public DateTime? LastClamDbUpdateUtc { get; set; }
     public string GitHubUpdateRepo { get; set; } = "c07411994-star/SentinelGuard";
     public bool AutoCheckAppUpdatesOnStartup { get; set; } = true;
+    public bool SilentAutoUpdateApp { get; set; } = true;
     public bool AutoQuarantineEnabled { get; set; } = false;
     public int AutoQuarantineThreshold { get; set; } = 75;
     public bool EnableHashCache { get; set; } = true;

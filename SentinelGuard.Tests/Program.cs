@@ -660,6 +660,37 @@ try
         Console.WriteLine($"    Cloud boundary error: {ex.Message}");
     }
     AssertCheck(cloudSafe, "回歸 #21: CloudReputationService 空白與短雜湊邊界安全");
+
+    // 22. Silent Staged Auto-Update (relaunch argument sanitization, staging guard & default setting)
+    bool defaultSilentOn = AppSettings.CreateDefault().SilentAutoUpdateApp;
+    string argsMinNotify = AppUpdateService.BuildRelaunchArguments(relaunchMinimized: true, notifyUpdatedVersion: "v1.0.4&calc.exe");
+    string argsPlain = AppUpdateService.BuildRelaunchArguments(relaunchMinimized: false, notifyUpdatedVersion: null);
+    var stageMissingSha = await updater.StageUpdateAsync(new AppUpdateCheckResult
+    {
+        IsUpdateAvailable = true,
+        LatestVersion = "9.9.9",
+        DownloadUrl = "https://github.com/owner/repo/releases/download/v9.9.9/SentinelGuard-app.zip",
+        DownloadAssetName = "SentinelGuard-app.zip",
+        Sha256AssetUrl = ""
+    });
+    var launchInvalid = updater.LaunchStagedUpdate(new StagedAppUpdate
+    {
+        Version = "9.9.9",
+        PayloadDirectory = Path.Combine(tempRoot, "nonexistent_payload"),
+        TargetExecutablePath = Path.Combine(tempRoot, "SentinelGuard.exe"),
+        TargetDirectory = tempRoot
+    });
+    bool silentUpdaterOk =
+        defaultSilentOn &&
+        argsMinNotify == "--minimized --updated-to 1.0.4calc.exe" &&
+        !argsMinNotify.Contains('&') &&
+        argsPlain == string.Empty &&
+        !stageMissingSha.Success &&
+        stageMissingSha.Staged is null &&
+        !launchInvalid.Success;
+    AssertCheck(silentUpdaterOk,
+        "回歸 #22: 靜默自動更新參數過濾、預下載校驗與空載荷防呆",
+        $"defaultOn={defaultSilentOn}, args='{argsMinNotify}'");
 }
 finally
 {

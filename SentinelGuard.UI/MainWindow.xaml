@@ -50,7 +50,7 @@
                             <TextBlock Text="縮小至系統匣" FontSize="12.5" Foreground="{StaticResource TextPrimary}"/>
                         </StackPanel>
                     </Button>
-                    <TextBlock x:Name="SidebarVersionText" Text="v1.0.3  ·  本機運算" FontSize="11.5" Foreground="{StaticResource TextSubtle}" HorizontalAlignment="Center"/>
+                    <TextBlock x:Name="SidebarVersionText" Text="v1.0.4  ·  本機運算" FontSize="11.5" Foreground="{StaticResource TextSubtle}" HorizontalAlignment="Center"/>
                 </StackPanel>
 
                 <!-- 4 Primary Commercial Pillars -->
@@ -767,7 +767,7 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0">
-                                    <TextBlock x:Name="AppVersionText" Text="SentinelGuard v1.0.3" FontSize="15" FontWeight="SemiBold"/>
+                                    <TextBlock x:Name="AppVersionText" Text="SentinelGuard v1.0.4" FontSize="15" FontWeight="SemiBold"/>
                                     <TextBlock x:Name="AppUpdateStatusText" Text="透過 GitHub Releases 檢查最新版本，更新前強制核對 SHA-256。"
                                                FontSize="12.5" Foreground="{StaticResource TextSecondary}" Margin="0,3,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
@@ -794,6 +794,20 @@
                                     <TextBlock Text="不佔用工作列，持續於背景執行即時防護與排程更新。" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0"/>
                                 </StackPanel>
                                 <CheckBox Grid.Column="1" x:Name="OptMinimizeToTray" Style="{StaticResource ToggleSwitch}" Click="QuickSettingToggle_Click"/>
+                            </Grid>
+
+                            <Border Height="1" Background="{StaticResource BorderHairline}"/>
+
+                            <Grid Margin="20,14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="背景自動靜默更新主程式" FontSize="13.5" FontWeight="Medium"/>
+                                    <TextBlock Text="發現新版時於背景驗證 SHA-256 並預下載，縮至系統匣閒置時無聲重啟完成升級。" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <CheckBox Grid.Column="1" x:Name="OptSilentAutoUpdate" Style="{StaticResource ToggleSwitch}" Click="QuickSettingToggle_Click"/>
                             </Grid>
 
                             <Border Height="1" Background="{StaticResource BorderHairline}"/>

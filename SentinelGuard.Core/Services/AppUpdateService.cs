@@ -24,10 +24,22 @@ public sealed class AppUpdateCheckResult
     public string StatusMessage { get; set; } = string.Empty;
 }
 
+public sealed class StagedAppUpdate
+{
+    public string Version { get; init; } = string.Empty;
+    public string ReleaseTag { get; init; } = string.Empty;
+    public string StageDirectory { get; init; } = string.Empty;
+    public string PayloadDirectory { get; init; } = string.Empty;
+    public string TargetExecutablePath { get; init; } = string.Empty;
+    public string TargetDirectory { get; init; } = string.Empty;
+    public string VerifiedSha256 { get; init; } = string.Empty;
+}
+
 /// <summary>
 /// GitHub Releases Online Self-Updater:
 /// Supports both clean multi-file SentinelGuard-app.zip (preferred) and single-file SentinelGuard.exe,
-/// with mandatory SHA-256 verification and atomic relaunch preserving runtime/tools/rules/data.
+/// with mandatory SHA-256 verification, two-phase silent background staging, and atomic relaunch
+/// preserving runtime/tools/rules/data.
 /// </summary>
 public sealed class AppUpdateService
 {
@@ -234,30 +246,59 @@ public sealed class AppUpdateService
         }
     }
 
-    public async Task<(bool Success, string Message)> DownloadAndStageUpdateAsync(
+    public static string BuildRelaunchArguments(bool relaunchMinimized, string? notifyUpdatedVersion = null)
+    {
+        var parts = new List<string>(2);
+        if (relaunchMinimized)
+        {
+            parts.Add("--minimized");
+        }
+
+        if (!string.IsNullOrWhiteSpace(notifyUpdatedVersion))
+        {
+            var safeVer = new string(notifyUpdatedVersion
+                .Trim()
+                .TrimStart('v', 'V')
+                .Where(c => char.IsLetterOrDigit(c) || c == '.' || c == '-')
+                .Take(24)
+                .ToArray());
+            if (!string.IsNullOrEmpty(safeVer))
+            {
+                parts.Add($"--updated-to {safeVer}");
+            }
+        }
+
+        return string.Join(" ", parts);
+    }
+
+    /// <summary>
+    /// Phase 1: Downloads, verifies mandatory SHA-256, and safely extracts the release payload
+    /// into a temporary staging folder without interrupting the running app.
+    /// </summary>
+    public async Task<(bool Success, StagedAppUpdate? Staged, string Message)> StageUpdateAsync(
         AppUpdateCheckResult release,
         Action<double>? onProgressPercent = null,
         CancellationToken cancellationToken = default)
     {
         if (release is null || !release.IsUpdateAvailable || string.IsNullOrWhiteSpace(release.DownloadUrl))
         {
-            return (false, "此版本沒有可自動下載的更新檔，請開啟 GitHub 頁面手動下載。");
+            return (false, null, "此版本沒有可自動下載的更新檔，請開啟 GitHub 頁面手動下載。");
         }
 
         if (!IsTrustedGitHubDownloadUrl(release.DownloadUrl))
         {
-            return (false, "安全驗證失敗：更新檔下載網址非受信任的 GitHub HTTPS 來源。");
+            return (false, null, "安全驗證失敗：更新檔下載網址非受信任的 GitHub HTTPS 來源。");
         }
 
         if (string.IsNullOrWhiteSpace(release.Sha256AssetUrl) || !IsTrustedGitHubDownloadUrl(release.Sha256AssetUrl))
         {
-            return (false, "安全驗證失敗：此版本缺少受信任的 SHA-256 校驗檔，已中止自動更新。");
+            return (false, null, "安全驗證失敗：此版本缺少受信任的 SHA-256 校驗檔，已中止自動更新。");
         }
 
         var currentExe = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
         {
-            return (false, "無法定位目前執行檔路徑。");
+            return (false, null, "無法定位目前執行檔路徑。");
         }
 
         var exeDir = Path.GetDirectoryName(currentExe)!;
@@ -274,7 +315,7 @@ public sealed class AppUpdateService
             if (!IsHexSha256(expectedHash))
             {
                 TryDeleteDirectory(stageDir);
-                return (false, "安全驗證失敗：遠端 SHA-256 校驗檔格式不正確，已中止更新。");
+                return (false, null, "安全驗證失敗：遠端 SHA-256 校驗檔格式不正確，已中止更新。");
             }
 
             using (var resp = await DownloadHttp.GetAsync(release.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
@@ -295,13 +336,14 @@ public sealed class AppUpdateService
                 }
             }
 
+            string actualHash;
             await using (var verifyStream = File.OpenRead(downloadPath))
             {
-                var actualHash = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, cancellationToken)).ToLowerInvariant();
+                actualHash = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream, cancellationToken)).ToLowerInvariant();
                 if (!actualHash.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
                 {
                     TryDeleteDirectory(stageDir);
-                    return (false, "安全驗證失敗：下載檔案 SHA-256 雜湊不符，已自動中止更新！");
+                    return (false, null, "安全驗證失敗：下載檔案 SHA-256 雜湊不符，已自動中止更新！");
                 }
             }
 
@@ -318,9 +360,50 @@ public sealed class AppUpdateService
 
             onProgressPercent?.Invoke(100.0);
 
+            var staged = new StagedAppUpdate
+            {
+                Version = release.LatestVersion,
+                ReleaseTag = release.ReleaseTag,
+                StageDirectory = stageDir,
+                PayloadDirectory = payloadDir,
+                TargetExecutablePath = currentExe,
+                TargetDirectory = exeDir,
+                VerifiedSha256 = actualHash
+            };
+
+            return (true, staged, $"已通過 SHA-256 驗證並備妥 v{release.LatestVersion} 更新檔。");
+        }
+        catch (Exception ex)
+        {
+            TryDeleteDirectory(stageDir);
+            return (false, null, $"下載或驗證更新失敗：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Phase 2: Launches a hidden swapper script that waits for the current process to exit,
+    /// atomically replaces the app binaries, cleans up the staging directory, and relaunches.
+    /// </summary>
+    public (bool Success, string Message) LaunchStagedUpdate(
+        StagedAppUpdate staged,
+        bool relaunchMinimized = false,
+        bool notifyUpdatedVersion = false)
+    {
+        if (staged is null ||
+            string.IsNullOrWhiteSpace(staged.PayloadDirectory) ||
+            !Directory.Exists(staged.PayloadDirectory) ||
+            string.IsNullOrWhiteSpace(staged.TargetExecutablePath) ||
+            string.IsNullOrWhiteSpace(staged.TargetDirectory))
+        {
+            return (false, "找不到已驗證的暫存更新檔，請重新檢查更新。");
+        }
+
+        try
+        {
             var swapScriptPath = Path.Combine(Path.GetTempPath(), $"sg_apply_update_{Guid.NewGuid():N}.bat");
-            var runtimeDir = Path.Combine(exeDir, "runtime");
+            var runtimeDir = Path.Combine(staged.TargetDirectory, "runtime");
             bool hasPortableRuntime = Directory.Exists(runtimeDir);
+            var relaunchArgs = BuildRelaunchArguments(relaunchMinimized, notifyUpdatedVersion ? staged.Version : null);
 
             string EscBat(string p) => p.Replace("%", "%%");
 
@@ -330,7 +413,7 @@ public sealed class AppUpdateService
             sb.AppendLine("set /a retries=0");
             sb.AppendLine("timeout /t 2 /nobreak >nul");
             sb.AppendLine(":retry");
-            sb.AppendLine($"xcopy /e /y /q /i \"{EscBat(payloadDir)}\\*\" \"{EscBat(exeDir)}\\\" >nul 2>&1");
+            sb.AppendLine($"xcopy /e /y /q /i \"{EscBat(staged.PayloadDirectory)}\\*\" \"{EscBat(staged.TargetDirectory)}\\\" >nul 2>&1");
             sb.AppendLine("if errorlevel 1 (");
             sb.AppendLine("  set /a retries+=1");
             sb.AppendLine("  if %retries% GEQ 20 goto cleanup");
@@ -338,16 +421,24 @@ public sealed class AppUpdateService
             sb.AppendLine("  goto retry");
             sb.AppendLine(")");
             sb.AppendLine(":cleanup");
-            sb.AppendLine($"rmdir /s /q \"{EscBat(stageDir)}\" >nul 2>&1");
+            sb.AppendLine($"rmdir /s /q \"{EscBat(staged.StageDirectory)}\" >nul 2>&1");
             if (hasPortableRuntime)
             {
                 sb.AppendLine($"set \"DOTNET_ROOT={EscBat(runtimeDir)}\"");
                 sb.AppendLine("set \"DOTNET_MULTILEVEL_LOOKUP=0\"");
             }
-            sb.AppendLine($"start \"\" \"{EscBat(currentExe)}\"");
+
+            if (string.IsNullOrEmpty(relaunchArgs))
+            {
+                sb.AppendLine($"start \"\" \"{EscBat(staged.TargetExecutablePath)}\"");
+            }
+            else
+            {
+                sb.AppendLine($"start \"\" \"{EscBat(staged.TargetExecutablePath)}\" {relaunchArgs}");
+            }
             sb.AppendLine("del \"%~f0\"");
 
-            await File.WriteAllTextAsync(swapScriptPath, sb.ToString(), new UTF8Encoding(false), cancellationToken);
+            File.WriteAllText(swapScriptPath, sb.ToString(), new UTF8Encoding(false));
 
             Process.Start(new ProcessStartInfo
             {
@@ -357,13 +448,41 @@ public sealed class AppUpdateService
                 WindowStyle = ProcessWindowStyle.Hidden
             });
 
-            return (true, $"已通過 SHA-256 驗證（v{release.LatestVersion}），正在自動重啟套用更新...");
+            return (true, $"已通過 SHA-256 驗證（v{staged.Version}），正在自動重啟套用更新...");
         }
         catch (Exception ex)
         {
-            TryDeleteDirectory(stageDir);
-            return (false, $"下載或套用更新失敗：{ex.Message}");
+            return (false, $"套用更新失敗：{ex.Message}");
         }
+    }
+
+    public static void CleanupStagedUpdate(StagedAppUpdate? staged)
+    {
+        if (staged is not null && !string.IsNullOrWhiteSpace(staged.StageDirectory))
+        {
+            TryDeleteDirectory(staged.StageDirectory);
+        }
+    }
+
+    public async Task<(bool Success, string Message)> DownloadAndStageUpdateAsync(
+        AppUpdateCheckResult release,
+        Action<double>? onProgressPercent = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (ok, staged, msg) = await StageUpdateAsync(release, onProgressPercent, cancellationToken);
+        if (!ok || staged is null)
+        {
+            return (false, msg);
+        }
+
+        var (launched, launchMsg) = LaunchStagedUpdate(staged, relaunchMinimized: false, notifyUpdatedVersion: false);
+        if (!launched)
+        {
+            CleanupStagedUpdate(staged);
+            return (false, launchMsg);
+        }
+
+        return (true, launchMsg);
     }
 
     private static bool IsHexSha256(string s)
