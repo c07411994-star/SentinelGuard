@@ -1,4 +1,4 @@
-# SentinelGuard — 開源多引擎混合防毒與行為監控平台 (C# / .NET 9 WPF)
+# SentinelGuard — 開源多引擎混合防毒與行為監控平台 (C# / .NET 10 WPF)
 
 SentinelGuard 是一套專為 Windows 設計、**隱私優先、透明可解釋、與 Windows Defender 和平共存**的四層混合式防護套件。它整合了開源安全引擎（VirusTotal **YARA-X**、Cisco **ClamAV**、**Sigma** 行為規則）與原生 Win32 安全 API，針對主流商業防毒常見的黑箱告警、隱私上傳、過重資源佔用等痛點進行重新設計。
 
@@ -20,7 +20,7 @@ SentinelGuard 是一套專為 Windows 設計、**隱私優先、透明可解釋�
 - **低干擾節能掃描模式**：YARA-X 自動預編譯為 `.yarc` 並採 `--scan-list` 批次掃描＋`--cpu-limit 25`，搭配快速掃描略過純媒體檔，大幅降低 CPU 佔用。
 - **即時資料夾防護 (`RealtimeMonitorService`)**：監控下載／桌面／啟動項等高風險目錄，自動略過瀏覽器未完成暫存檔（`.crdownload`、`.part`、`.tmp`），支援高風險自動加密隔離。
 - **AES-256 加密隔離保險庫 (`QuarantineService`)**：將威脅檔案以 AES-256-CBC 加密封裝為 `.sgq` 無害檔並刪除原檔，還原時自動校驗 SHA-256 完整性。金鑰索引會先寫入並保留備份，確認成功後才刪除原檔。
-- **零第三方 NuGet 相依**：完全採用 .NET 9 標準庫與原生 Windows API（`wintrust.dll`、`wevtapi.dll`、`advapi32.dll`、`ntdll.dll`、`kernel32.dll`），離線即可秒速編譯。
+- **零第三方 NuGet 相依**：完全採用 .NET 10 標準庫與原生 Windows API（`wintrust.dll`、`wevtapi.dll`、`advapi32.dll`、`ntdll.dll`、`kernel32.dll`），離線即可秒速編譯。
 
 ## 快速啟動
 
@@ -29,7 +29,7 @@ SentinelGuard 是一套專為 Windows 設計、**隱私優先、透明可解釋�
 dotnet build SentinelGuard.sln -c Release
 
 # 啟動桌面應用程式
-.\SentinelGuard.UI\bin\Release\net9.0-windows\SentinelGuard.exe
+.\SentinelGuard.UI\bin\Release\net10.0-windows\SentinelGuard.exe
 
 # 執行自動化端對端驗證測試（每次 push 也會由 GitHub Actions 在 Windows 上執行）
 dotnet run --project SentinelGuard.Tests\SentinelGuard.Tests.csproj -c Release
