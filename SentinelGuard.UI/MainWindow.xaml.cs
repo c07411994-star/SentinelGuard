@@ -161,44 +161,84 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        LoadSettingsIntoUi();
-
         var ver = AppUpdateService.GetCurrentVersionString();
-        SidebarVersionText.Text = _orchestrator.IsPortableMode ? $"v{ver} · 隨身移動版" : $"v{ver} · 本機運算";
-        if (_orchestrator.IsPortableMode)
+
+        // Protection first, and every step on its own: a failure in one must not keep the others from running
+        bool monitorsOk = RunStartupStep("即時檔案防護", () =>
         {
-            BrandSubtitle.Text = "隨身移動版";
-            OptStartWithWindows.IsEnabled = false;
-            StartWithWindowsTitle.Text = "Windows 開機自動啟動（隨身移動版不適用）";
-            StartWithWindowsDesc.Text = "隨身移動版不寫入目標電腦的開機機碼，保持免安裝無痕特性。";
+            if (_orchestrator.Settings.Current.RealtimeProtectionEnabled) _orchestrator.RealtimeMonitor.Start();
+        });
+        monitorsOk &= RunStartupStep("異常行為監控", _orchestrator.BehaviorMonitor.Start);
+        monitorsOk &= RunStartupStep("對外連線監控", _orchestrator.NetworkMonitor.Start);
+        RunStartupStep("自動更新", _orchestrator.AutoUpdater.Start);
+
+        RunStartupStep("載入設定", LoadSettingsIntoUi);
+        RunStartupStep("版本資訊", () =>
+        {
+            SidebarVersionText.Text = _orchestrator.IsPortableMode ? $"v{ver} · 隨身移動版" : $"v{ver} · 本機運算";
+            if (_orchestrator.IsPortableMode)
+            {
+                BrandSubtitle.Text = "隨身移動版";
+                OptStartWithWindows.IsEnabled = false;
+                StartWithWindowsTitle.Text = "Windows 開機自動啟動（隨身移動版不適用）";
+                StartWithWindowsDesc.Text = "隨身移動版不寫入目標電腦的開機機碼，保持免安裝無痕特性。";
+            }
+        });
+        RunStartupStep("隔離保險庫", RefreshQuarantineList);
+        RunStartupStep("防火牆規則", () => RefreshFirewallRulesList());
+        RunStartupStep("防護開關", SyncProtectionToggles);
+        LogActivity(monitorsOk
+            ? $"SentinelGuard v{ver} 已啟動，各項防護就緒。"
+            : $"SentinelGuard v{ver} 已啟動，但部分防護未能啟動。");
+
+        try
+        {
+            await RefreshHealthStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            ReportStartupFailure("防護狀態", ex);
         }
 
-        RefreshQuarantineList();
-
-        if (_orchestrator.Settings.Current.RealtimeProtectionEnabled)
+        RunStartupStep("軟體更新檢查", () =>
         {
-            _orchestrator.RealtimeMonitor.Start();
-        }
-        _orchestrator.BehaviorMonitor.Start();
-        _orchestrator.NetworkMonitor.Start();
-        RefreshFirewallRulesList();
-        _orchestrator.AutoUpdater.Start();
+            if (_orchestrator.Settings.Current.AutoCheckAppUpdatesOnStartup ||
+                _orchestrator.Settings.Current.SilentAutoUpdateApp)
+            {
+                _ = RunAppUpdateLoopAsync(_lifecycleCts.Token);
+            }
+        });
 
-        SyncProtectionToggles();
-        LogActivity($"SentinelGuard v{ver} 已啟動，各項防護就緒。");
-        await RefreshHealthStatusAsync();
-
-        if (_orchestrator.Settings.Current.AutoCheckAppUpdatesOnStartup ||
-            _orchestrator.Settings.Current.SilentAutoUpdateApp)
+        RunStartupStep("縮小至系統匣", () =>
         {
-            _ = RunAppUpdateLoopAsync(_lifecycleCts.Token);
-        }
+            if (App.StartMinimizedToTray) MinimizeToTray(showHint: false);
+        });
 
-        if (App.StartMinimizedToTray)
+        RunStartupStep("更新結果通知", () => ShowUpdateResult(ver));
+    }
+
+    private bool RunStartupStep(string name, Action step)
+    {
+        try
         {
-            MinimizeToTray(showHint: false);
+            step();
+            return true;
         }
+        catch (Exception ex)
+        {
+            ReportStartupFailure(name, ex);
+            return false;
+        }
+    }
 
+    private void ReportStartupFailure(string name, Exception ex)
+    {
+        App.LogError(ex);
+        LogActivity($"[啟動異常] {name}：{ex.Message}");
+    }
+
+    private void ShowUpdateResult(string ver)
+    {
         if (App.FailedUpdateVersion is { } failedVersion)
         {
             LogActivity($"[軟體更新] v{failedVersion} 套用失敗，已還原為原版本 v{ver}。");
@@ -466,8 +506,15 @@ public partial class MainWindow : Window
         {
             status = await _orchestrator.GetHealthStatusAsync();
         }
-        catch
+        catch (Exception ex)
         {
+            if (_isExitingApplication) return;
+            App.LogError(ex);
+            HomeShieldHalo.Background = ShieldWarnBg;
+            HomeShieldHalo.BorderBrush = ShieldWarnBd;
+            HomeShieldVector.Stroke = ShieldWarnFg;
+            HomeHeroTitle.Text = "無法確認防護狀態";
+            HomeHeroSubtitle.Text = "讀取引擎狀態時發生錯誤，詳情請見 error.log。";
             return;
         }
 
@@ -806,11 +853,13 @@ public partial class MainWindow : Window
             ApplyScanFilter();
 
             int threatCount = reports.Count(r => r.ThreatLevel >= ThreatLevel.Medium);
+            int unsureCount = reports.Count(r => r.NotScanned || r.Inconclusive);
+            string unsureText = unsureCount > 0 ? $"，未完整檢查 {unsureCount} 檔" : "";
             int cacheCount = reports.Count(r => r.FromCache);
             ScanProgressBar.Value = 100;
             ScanStatusText.Text = FileScanReport.DescribeTotals(reports);
             ScanStatsText.Text = $"共 {reports.Count} 檔 · 快取 {cacheCount} · 可疑 {threatCount}";
-            LogActivity($"{title}完成（{reports.Count} 檔，可疑 {threatCount} 檔）。");
+            LogActivity($"{title}完成（{reports.Count} 檔，可疑 {threatCount} 檔{unsureText}）。");
 
             if (threatCount > 0 && _visibleScanReports.Count > 0)
             {
@@ -901,7 +950,11 @@ public partial class MainWindow : Window
         if (_visibleScanReports.Count == 0 && onlyThreats)
         {
             ScannerEmptyState.Visibility = Visibility.Collapsed;
-            ScannerFilteredEmptyDesc.Text = $"本次共檢查 {_allScanReports.Count:N0} 個檔案，未偵測到任何可疑項目。";
+            int unsure = _allScanReports.Count(r => r.NotScanned || r.Inconclusive);
+            ScannerFilteredEmptyTitle.Text = unsure == 0 ? "所有已掃描檔案皆安全" : "未發現可疑項目，但部分檔案未完整檢查";
+            ScannerFilteredEmptyDesc.Text = unsure == 0
+                ? $"本次共檢查 {_allScanReports.Count:N0} 個檔案，未偵測到任何可疑項目。"
+                : $"本次共 {_allScanReports.Count:N0} 個檔案，其中 {unsure:N0} 個未掃描或未能完整檢查，無法確認是否安全。";
             ScannerFilteredEmptyState.Visibility = Visibility.Visible;
             ScanResultsGrid.Visibility = Visibility.Collapsed;
             ResetEvidenceDrawer();
@@ -1501,8 +1554,22 @@ public partial class MainWindow : Window
 
     private void RefreshQuarantineList()
     {
+        List<QuarantineRecord> records;
+        try
+        {
+            records = _orchestrator.Quarantine.GetAllRecords();
+        }
+        catch (Exception ex)
+        {
+            // Keep the last known list: an unreadable index is not an empty vault
+            App.LogError(ex);
+            LogActivity($"無法讀取隔離紀錄：{ex.Message}");
+            SubTabQuarantine.Content = "隔離保險庫（無法讀取）";
+            return;
+        }
+
         _quarantineRecords.Clear();
-        foreach (var rec in _orchestrator.Quarantine.GetAllRecords())
+        foreach (var rec in records)
         {
             _quarantineRecords.Add(rec);
         }

@@ -90,19 +90,19 @@
                 <!-- Centerpiece Hero Protection Status (Generous breathing room, ONE clear primary CTA) -->
                 <StackPanel Grid.Row="0" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,0,0,18">
                     <Border x:Name="HomeShieldHalo" Width="76" Height="76" CornerRadius="20"
-                            Background="#102C28" BorderBrush="#1F5C52" BorderThickness="1.5"
+                            Background="#1B2230" BorderBrush="#374151" BorderThickness="1.5"
                             HorizontalAlignment="Center" Margin="0,0,0,18">
                         <Viewbox Width="40" Height="40">
                             <Path x:Name="HomeShieldVector"
                                   Data="M12,2 L20,5.5 L20,11.5 C20,16.5 16.5,20.8 12,22 C7.5,20.8 4,16.5 4,11.5 L4,5.5 Z M8.8,12 L11.2,14.4 L15.8,9.4"
-                                  Stroke="#34D399" StrokeThickness="1.9" Fill="Transparent"
+                                  Stroke="#9CA3B5" StrokeThickness="1.9" Fill="Transparent"
                                   StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
                                   Width="24" Height="24"/>
                         </Viewbox>
                     </Border>
 
-                    <TextBlock x:Name="HomeHeroTitle" Text="您的電腦受到保護" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center"/>
-                    <TextBlock x:Name="HomeHeroSubtitle" Text="即時資料夾防護與對外連線監控運作中，所有檢測均於本機完成。"
+                    <TextBlock x:Name="HomeHeroTitle" Text="正在啟動防護…" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center"/>
+                    <TextBlock x:Name="HomeHeroSubtitle" Text="正在啟動即時檔案防護與連線監控，請稍候。"
                                FontSize="13.5" Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Center" Margin="0,7,0,24"/>
 
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
@@ -303,7 +303,7 @@
                                 <Path Data="M12,2 L20,5.5 L20,11.5 C20,16.5 16.5,20.8 12,22 C7.5,20.8 4,16.5 4,11.5 L4,5.5 Z M8.8,12 L11.2,14.4 L15.8,9.4"
                                       Stroke="#34D399" StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Width="24" Height="24"/>
                             </Viewbox>
-                            <TextBlock Text="所有已掃描檔案皆安全" FontSize="15.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                            <TextBlock x:Name="ScannerFilteredEmptyTitle" Text="所有已掃描檔案皆安全" FontSize="15.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
                             <TextBlock x:Name="ScannerFilteredEmptyDesc" Text="在本次掃描中未偵測到任何可疑項目。"
                                        FontSize="13" Foreground="{StaticResource TextSecondary}" HorizontalAlignment="Center" Margin="0,6,0,14"/>
                             <Button Content="顯示全部掃描結果" Style="{StaticResource CompactActionButton}" HorizontalAlignment="Center" Click="BtnShowAllScanResults_Click"/>
@@ -316,11 +316,11 @@
                             <DataGridTemplateColumn Header="風險" Width="76" SortMemberPath="RiskScore">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
-                                        <Border Background="{Binding ThreatLevel, Converter={StaticResource ThreatBgConverter}}"
-                                                BorderBrush="{Binding ThreatLevel, Converter={StaticResource ThreatBorderConverter}}"
+                                        <Border Background="{Binding BadgeLevel, Converter={StaticResource ThreatBgConverter}}"
+                                                BorderBrush="{Binding BadgeLevel, Converter={StaticResource ThreatBorderConverter}}"
                                                 BorderThickness="1" CornerRadius="6" Padding="8,2" HorizontalAlignment="Left">
                                             <TextBlock Text="{Binding RiskScore}" FontWeight="SemiBold" FontSize="12"
-                                                       Foreground="{Binding ThreatLevel, Converter={StaticResource ThreatFgConverter}}"/>
+                                                       Foreground="{Binding BadgeLevel, Converter={StaticResource ThreatFgConverter}}"/>
                                         </Border>
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
@@ -328,11 +328,11 @@
                             <DataGridTemplateColumn Header="結果" Width="92" SortMemberPath="ThreatLevel">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
-                                        <Border Background="{Binding ThreatLevel, Converter={StaticResource ThreatBgConverter}}"
-                                                BorderBrush="{Binding ThreatLevel, Converter={StaticResource ThreatBorderConverter}}"
+                                        <Border Background="{Binding BadgeLevel, Converter={StaticResource ThreatBgConverter}}"
+                                                BorderBrush="{Binding BadgeLevel, Converter={StaticResource ThreatBorderConverter}}"
                                                 BorderThickness="1" CornerRadius="10" Padding="9,2" HorizontalAlignment="Left">
                                             <TextBlock Text="{Binding ThreatLevelDisplay}" FontWeight="SemiBold" FontSize="11.5"
-                                                       Foreground="{Binding ThreatLevel, Converter={StaticResource ThreatFgConverter}}"/>
+                                                       Foreground="{Binding BadgeLevel, Converter={StaticResource ThreatFgConverter}}"/>
                                         </Border>
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
@@ -544,11 +544,11 @@
                                 <DataGridTemplateColumn Header="結果" Width="88" SortMemberPath="ThreatLevel">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <Border Background="{Binding ThreatLevel, Converter={StaticResource ThreatBgConverter}}"
-                                                    BorderBrush="{Binding ThreatLevel, Converter={StaticResource ThreatBorderConverter}}"
+                                            <Border Background="{Binding BadgeLevel, Converter={StaticResource ThreatBgConverter}}"
+                                                    BorderBrush="{Binding BadgeLevel, Converter={StaticResource ThreatBorderConverter}}"
                                                     BorderThickness="1" CornerRadius="10" Padding="8,2" HorizontalAlignment="Left">
                                                 <TextBlock Text="{Binding ThreatLevelDisplay}" FontWeight="SemiBold" FontSize="11.5"
-                                                           Foreground="{Binding ThreatLevel, Converter={StaticResource ThreatFgConverter}}"/>
+                                                           Foreground="{Binding BadgeLevel, Converter={StaticResource ThreatFgConverter}}"/>
                                             </Border>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
