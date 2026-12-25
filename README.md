@@ -22,6 +22,14 @@ SentinelGuard 是一套專為 Windows 設計、**隱私優先、透明可解釋�
 - **AES-256 加密隔離保險庫 (`QuarantineService`)**：將威脅檔案以 AES-256-CBC 加密封裝為 `.sgq` 無害檔並刪除原檔，還原時自動校驗 SHA-256 完整性。金鑰索引會先寫入並保留備份，確認成功後才刪除原檔。
 - **零第三方 NuGet 相依**：完全採用 .NET 10 標準庫與原生 Windows API（`wintrust.dll`、`wevtapi.dll`、`advapi32.dll`、`ntdll.dll`、`kernel32.dll`），離線即可秒速編譯。
 
+## 發布與維護
+
+推送 `vX.Y.Z` 格式的標籤（例如 `v1.1.0`）就會自動建置並發布新版本。發布版本自帶 .NET 10 執行環境，使用者不會從 Windows Update 拿到它的安全修補，必須由我們重新發布。
+
+`.NET runtime check` 工作流程每週比對一次最新 Release 內含的執行環境與 NuGet 上最新的 10.0 修補版，也可以在 Actions 頁面手動執行。如果它因為版本較舊而失敗，請把版號加一並推送標籤（例如目前是 `v1.1.0` 就推送 `v1.1.1`），發布流程會自動帶入最新的 .NET 10 修補版。如果失敗原因是下載或連線錯誤，重新執行即可。
+
+儲存庫超過 60 天沒有任何活動時，GitHub 會停用排程，需要到 Actions 頁面重新啟用。
+
 ## 快速啟動
 
 ```powershell
