@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -9,11 +10,19 @@ namespace SentinelGuard.Core.Engines.L1;
 /// <summary>
 /// L1 VirusTotal YARA-X (yr.exe) engine integration (Optimized for Low-CPU & High Throughput):
 /// - Pre-compiles *.yar/*.yara rules into a single binary .yarc cache (zero redundant recompilation)
-/// - Batch folder scans run in ONE yr.exe invocation using --scan-list + --compiled-rules
+/// - Folder scans run many files per yr.exe invocation using --scan-list + --compiled-rules
 /// - Native CPU throttling (--cpu-limit 25 --threads 2) + BelowNormal process priority
 /// </summary>
 public sealed class YaraXEngine
 {
+    // yr.exe queues at most 128 paths: when it times out with more than that still unread, it never exits
+    private const int MaxBatchFiles = 100;
+    private const long MaxBatchBytes = 128L * 1024 * 1024;
+
+    // After every file, yr.exe sleeps until its CPU use is down to this share, so a run takes up to 4 times as long
+    private const int CpuLimitPercent = 25;
+    private const int CpuLimitSlowdown = 100 / CpuLimitPercent;
+
     private readonly string _compiledRulePath;
     private readonly string _compiledRuleSigPath;
     private readonly object _compileLock = new();
@@ -238,15 +247,16 @@ public sealed class YaraXEngine
     public async Task<(List<EvidenceItem> Hits, bool Completed)> ScanFileWithStatusAsync(
         string filePath,
         bool lowCpuMode = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        long maxFileBytes = long.MaxValue)
     {
-        var (batch, incomplete) = await ScanBatchWithStatusAsync([filePath], lowCpuMode, cancellationToken);
+        var (batch, incomplete) = await ScanBatchWithStatusAsync([filePath], lowCpuMode, cancellationToken, maxFileBytes);
         return (batch.TryGetValue(filePath, out var hits) ? hits : [], incomplete.Count == 0);
     }
 
     /// <summary>
-    /// Scans hundreds or thousands of files in ONE single YARA-X process using --scan-list
-    /// and --compiled-rules, eliminating per-file process startup and rule recompilation overhead.
+    /// Scans any number of files with one YARA-X process per batch, using --scan-list and --compiled-rules,
+    /// which avoids per-file process startup and rule recompilation overhead.
     /// </summary>
     public async Task<Dictionary<string, List<EvidenceItem>>> ScanBatchAsync(
         IReadOnlyList<string> filePaths,
@@ -259,38 +269,147 @@ public sealed class YaraXEngine
 
     /// <summary>
     /// As <see cref="ScanBatchAsync"/>, but also names the files that were not completely scanned: for those,
-    /// "no hits" means "unknown", and callers must not cache them as clean.
+    /// "no hits" means "unknown", and callers must not cache them as clean. Files over
+    /// <paramref name="maxFileBytes"/> are not scanned and count as incomplete.
     /// </summary>
     public async Task<(Dictionary<string, List<EvidenceItem>> Hits, HashSet<string> Incomplete)> ScanBatchWithStatusAsync(
         IReadOnlyList<string> filePaths,
         bool lowCpuMode = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        long maxFileBytes = long.MaxValue)
     {
-        var resultsByPath = new Dictionary<string, List<EvidenceItem>>(StringComparer.OrdinalIgnoreCase);
-        var allFiles = new HashSet<string>(filePaths, StringComparer.OrdinalIgnoreCase);
-        if (filePaths.Count == 0) return (resultsByPath, []);
-        if (!IsAvailable) return (resultsByPath, allFiles);
+        var hits = new Dictionary<string, List<EvidenceItem>>(StringComparer.OrdinalIgnoreCase);
+        var incomplete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (filePaths.Count == 0) return (hits, incomplete);
+
+        var distinctPaths = filePaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (!IsAvailable)
+        {
+            incomplete.UnionWith(distinctPaths);
+            return (hits, incomplete);
+        }
 
         var compiledPath = EnsureCompiledRules();
-        var ruleFiles = compiledPath is null ? GetRuleFiles() : [];
-        if (compiledPath is null && ruleFiles.Length == 0) return (resultsByPath, []); // no rules installed
+        string[] rulePaths = compiledPath is null ? GetRuleFiles() : [compiledPath];
+        if (rulePaths.Length == 0) return (hits, incomplete); // no rules installed
 
-        var validPaths = new List<string>(filePaths.Count);
-        foreach (var fp in filePaths)
+        var files = new List<ScanTarget>(distinctPaths.Count);
+        foreach (var path in distinctPaths)
         {
-            if (!string.IsNullOrWhiteSpace(fp) && File.Exists(fp))
+            if (TryGetLength(path) is { } length && length <= maxFileBytes && IsValidUnicode(path)) files.Add(new ScanTarget(path, length));
+            else incomplete.Add(path);
+        }
+
+        var batches = SplitIntoBatches(files);
+        var options = new RunOptions(rulePaths, compiledPath is not null, lowCpuMode, CpuLimit: false, maxFileBytes);
+
+        // An unfinished batch is retried in ever smaller parts until only the files to blame are left. Without a
+        // limit, a folder full of such files would keep the scan busy for days.
+        var retryLimit = TimeSpan.FromMinutes(5) + 2 * batches.Aggregate(TimeSpan.Zero, (sum, b) => sum + GetRunTimeout(b, lowCpuMode));
+        var retryClock = new Stopwatch();
+        bool engineChecked = false;
+        bool engineBroken = false;
+
+        foreach (var batch in batches)
+        {
+            var parts = new Stack<List<ScanTarget>>([batch]);
+            bool retrying = false;
+            while (parts.TryPop(out var part))
             {
-                validPaths.Add(fp);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (engineBroken || (retrying && retryClock.Elapsed > retryLimit))
+                {
+                    incomplete.UnionWith(part.Select(f => f.Path));
+                    continue;
+                }
+
+                if (retrying) retryClock.Start();
+                // Retries run at low priority but without --cpu-limit: after a timeout yr.exe would first sleep for three
+                // times as long as it has worked
+                var outcome = await RunScanAsync(part, options with { CpuLimit = lowCpuMode && !retrying }, hits, incomplete, cancellationToken);
+                if (outcome == RunOutcome.Failed && !engineChecked && files.Count > 1)
+                {
+                    // Is it these files, or can yr.exe not run at all? An empty scan tells, and saves pointless retries.
+                    engineChecked = true;
+                    engineBroken = await RunScanAsync([], options, hits, incomplete, cancellationToken) != RunOutcome.Finished;
+                }
+                retryClock.Stop();
+                if (outcome == RunOutcome.Finished) continue;
+
+                if (part.Count == 1 || engineBroken)
+                {
+                    incomplete.UnionWith(part.Select(f => f.Path));
+                    continue;
+                }
+                foreach (var smaller in part.Chunk((part.Count + 3) / 4).Reverse()) parts.Push([.. smaller]);
+                retrying = true;
             }
         }
-        if (validPaths.Count == 0) return (resultsByPath, []);
 
-        bool completed = false;
+        return (hits, incomplete);
+    }
 
-        string? tempListFile = null;
+    private readonly record struct ScanTarget(string Path, long Length);
+
+    private sealed record RunOptions(string[] RulePaths, bool Compiled, bool LowCpuMode, bool CpuLimit, long MaxFileBytes);
+
+    private enum RunOutcome
+    {
+        /// <summary>Every file was scanned, except those added to the incomplete set.</summary>
+        Finished,
+        /// <summary>yr.exe ran out of time and left an unknown part of the files unscanned.</summary>
+        TimedOut,
+        /// <summary>yr.exe crashed, could not start, was killed or reported something unexpected.</summary>
+        Failed
+    }
+
+    private static List<List<ScanTarget>> SplitIntoBatches(List<ScanTarget> files)
+    {
+        var batches = new List<List<ScanTarget>>();
+        long bytes = 0;
+        foreach (var file in files)
+        {
+            if (batches.Count == 0 || batches[^1].Count >= MaxBatchFiles || bytes + file.Length > MaxBatchBytes)
+            {
+                batches.Add([]);
+                bytes = 0;
+            }
+            batches[^1].Add(file);
+            bytes += file.Length;
+        }
+        return batches;
+    }
+
+    /// <summary>--timeout covers the whole run, so it has to grow with the work: 10 MB/s and 50 ms per file is a slow disk.</summary>
+    private TimeSpan GetRunTimeout(List<ScanTarget> files, bool cpuLimit)
+    {
+        if (RunTimeout is { } fixedTimeout) return fixedTimeout;
+        double work = files.Count * 0.05 + files.Sum(f => f.Length) / (10.0 * 1024 * 1024);
+        // The sleep that --cpu-limit adds comes after each file, so it only delays the files that follow
+        return TimeSpan.FromSeconds(Math.Ceiling(10 + work * (cpuLimit && files.Count > 1 ? CpuLimitSlowdown : 1)));
+    }
+
+    /// <summary>
+    /// Runs yr.exe once. Hits are added even when the run does not finish. Its exit code alone proves nothing:
+    /// it is 0 after a timeout and after unreadable files, which are only reported on stderr.
+    /// </summary>
+    private async Task<RunOutcome> RunScanAsync(
+        List<ScanTarget> files,
+        RunOptions options,
+        Dictionary<string, List<EvidenceItem>> hits,
+        HashSet<string> incomplete,
+        CancellationToken cancellationToken)
+    {
+        // A list even for one file: yr.exe expands wildcards in its arguments, so "[ab].exe" could scan a.exe instead
+        string listFile = Path.Combine(Path.GetTempPath(), $"sg_yara_list_{Guid.NewGuid():N}.txt");
+        var timeout = GetRunTimeout(files, options.CpuLimit);
         Process? proc = null;
+        Task<string>? stdoutTask = null;
+        Task<string>? stderrTask = null;
         try
         {
+            await File.WriteAllLinesAsync(listFile, files.Select(f => f.Path), new UTF8Encoding(false), cancellationToken);
+
             proc = new Process
             {
                 StartInfo = new ProcessStartInfo
@@ -300,93 +419,141 @@ public sealed class YaraXEngine
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true,
-                    StandardOutputEncoding = Encoding.UTF8
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
                 }
             };
 
-            proc.StartInfo.ArgumentList.Add("scan");
-            proc.StartInfo.ArgumentList.Add("--output-format");
-            proc.StartInfo.ArgumentList.Add("ndjson");
-            proc.StartInfo.ArgumentList.Add("--print-meta");
-            proc.StartInfo.ArgumentList.Add("--disable-warnings");
-            proc.StartInfo.ArgumentList.Add("--skip-larger");
-            proc.StartInfo.ArgumentList.Add("31457280");
-            proc.StartInfo.ArgumentList.Add("--timeout");
-            proc.StartInfo.ArgumentList.Add(RunTimeout is { } t ? ((int)t.TotalSeconds).ToString() : validPaths.Count == 1 ? "10" : "15");
-            proc.StartInfo.ArgumentList.Add("--threads");
-            proc.StartInfo.ArgumentList.Add(lowCpuMode ? "2" : Math.Clamp(Environment.ProcessorCount / 2, 2, 4).ToString());
-
-            if (lowCpuMode)
+            var args = proc.StartInfo.ArgumentList;
+            args.Add("scan");
+            args.Add("--output-format");
+            args.Add("ndjson");
+            args.Add("--print-meta");
+            args.Add("--disable-warnings");
+            if (options.MaxFileBytes != long.MaxValue)
             {
-                proc.StartInfo.ArgumentList.Add("--cpu-limit");
-                proc.StartInfo.ArgumentList.Add("25");
+                args.Add("--skip-larger");
+                args.Add(options.MaxFileBytes.ToString(CultureInfo.InvariantCulture));
             }
-
-            if (compiledPath is not null)
+            args.Add("--timeout");
+            args.Add(((long)Math.Max(1, timeout.TotalSeconds)).ToString(CultureInfo.InvariantCulture));
+            args.Add("--threads");
+            args.Add(options.LowCpuMode ? "2" : Math.Clamp(Environment.ProcessorCount / 2, 2, 4).ToString(CultureInfo.InvariantCulture));
+            if (options.CpuLimit)
             {
-                proc.StartInfo.ArgumentList.Add("--compiled-rules");
+                args.Add("--cpu-limit");
+                args.Add(CpuLimitPercent.ToString(CultureInfo.InvariantCulture));
             }
-
-            if (validPaths.Count > 1)
-            {
-                tempListFile = Path.Combine(Path.GetTempPath(), $"sg_yara_list_{Guid.NewGuid():N}.txt");
-                await File.WriteAllLinesAsync(tempListFile, validPaths, new UTF8Encoding(false), cancellationToken);
-                proc.StartInfo.ArgumentList.Add("--scan-list");
-            }
+            if (options.Compiled) args.Add("--compiled-rules");
+            args.Add("--scan-list");
 
             // Positional arguments MUST follow all options: <RULES_PATH>... <TARGET_PATH>
-            if (compiledPath is not null)
-            {
-                proc.StartInfo.ArgumentList.Add(compiledPath);
-            }
-            else
-            {
-                foreach (var ruleFile in ruleFiles)
-                {
-                    proc.StartInfo.ArgumentList.Add(ruleFile);
-                }
-            }
-
-            proc.StartInfo.ArgumentList.Add(tempListFile ?? validPaths[0]);
+            foreach (var rulePath in options.RulePaths) args.Add(rulePath);
+            args.Add(listFile);
 
             proc.Start();
             try
             {
-                proc.PriorityClass = lowCpuMode ? ProcessPriorityClass.BelowNormal : ProcessPriorityClass.Normal;
+                proc.PriorityClass = options.LowCpuMode ? ProcessPriorityClass.BelowNormal : ProcessPriorityClass.Normal;
             }
             catch { }
 
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-            await proc.WaitForExitAsync(cancellationToken);
-            string stdout = await stdoutTask;
-            _ = await stderrTask;
-            completed = proc.ExitCode == 0;
+            stdoutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
 
-            if (!string.IsNullOrWhiteSpace(stdout))
+            // yr.exe stops at its own timeout, but only after the sleep that --cpu-limit adds to the last file
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(timeout * (options.CpuLimit ? CpuLimitSlowdown : 1) + KillGrace);
+            bool exited = true;
+            try
             {
-                ParseBatchNdjsonOutput(stdout, validPaths.Count == 1 ? validPaths[0] : null, resultsByPath);
+                await proc.WaitForExitAsync(deadline.Token);
             }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                TryKillProcess(proc);
+                exited = false;
+            }
+
+            // Both pipes close with the process; the limit is for a child that survived and still holds them
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            bool outputOk = ParseBatchNdjsonOutput(await stdoutTask, hits);
+            var (errors, unreadable) = ParseErrors(await stderrTask, files);
+
+            if (errors != RunOutcome.Finished) return errors;
+            if (!exited || !outputOk || proc.ExitCode != 0) return RunOutcome.Failed;
+
+            incomplete.UnionWith(unreadable);
+            // yr.exe silently skips a file that has grown over the limit since it was listed
+            incomplete.UnionWith(files.Select(f => f.Path).Where(path => TryGetLength(path) > options.MaxFileBytes));
+            return RunOutcome.Finished;
         }
-        catch (OperationCanceledException)
+        catch (Exception ex)
         {
             if (proc is not null) TryKillProcess(proc);
-            throw;
-        }
-        catch
-        {
-            // Keep resilient: reported to the caller as not completed
+            // Closing the pipes under a pending read must not surface later as an unobserved exception
+            foreach (var read in new[] { stdoutTask, stderrTask })
+            {
+                _ = read?.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            }
+            if (ex is OperationCanceledException) throw;
+            return RunOutcome.Failed;
         }
         finally
         {
             proc?.Dispose();
-            if (tempListFile is not null)
-            {
-                try { File.Delete(tempListFile); } catch { }
-            }
+            try { File.Delete(listFile); } catch { }
         }
+    }
 
-        return (resultsByPath, completed ? [] : allFiles);
+    /// <summary>
+    /// Sorts what yr.exe wrote to stderr into problems of single files and problems of the whole run. A timeout also
+    /// names a file, but it ends the run; anything not understood counts against the whole run as well.
+    /// </summary>
+    private static (RunOutcome Outcome, List<string> Unreadable) ParseErrors(string stderr, List<ScanTarget> files)
+    {
+        var outcome = RunOutcome.Finished;
+        var unreadable = new List<string>();
+        foreach (var line in stderr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!line.StartsWith("error", StringComparison.Ordinal)) continue;
+            // "error: timeout" before a file is opened, 'error: scanning "...": timeout' while it is being scanned
+            if (line.EndsWith(": timeout", StringComparison.Ordinal))
+            {
+                outcome = RunOutcome.TimedOut;
+                continue;
+            }
+            // "error: can't open `<path>`: ..." or 'error: scanning "...": can not open `<path>`: ...'
+            int named = files.FindIndex(f => line.Contains($"`{f.Path}`: ", StringComparison.Ordinal));
+            if (named >= 0) unreadable.Add(files[named].Path);
+            else if (outcome == RunOutcome.Finished) outcome = RunOutcome.Failed;
+        }
+        return (outcome, unreadable);
+    }
+
+    private static long? TryGetLength(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? info.Length : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // NTFS allows names that are not valid Unicode. The UTF-8 file list cannot express them and would name another file.
+    private static bool IsValidUnicode(string path)
+    {
+        for (int i = 0; i < path.Length; i++)
+        {
+            if (!char.IsSurrogate(path[i])) continue;
+            if (!char.IsSurrogatePair(path, i)) return false;
+            i++;
+        }
+        return true;
     }
 
     /// <summary>Changes whenever a rule file is added, edited or removed.</summary>
@@ -396,28 +563,25 @@ public sealed class YaraXEngine
         catch { return string.Empty; }
     }
 
-    private static void ParseBatchNdjsonOutput(
+    /// <summary>False when a result could not be read, which may have been a detection.</summary>
+    private static bool ParseBatchNdjsonOutput(
         string stdout,
-        string? singleTargetFallback,
         Dictionary<string, List<EvidenceItem>> resultsByPath)
     {
+        bool ok = true;
         using var reader = new StringReader(stdout);
         string? line;
         while ((line = reader.ReadLine()) is not null)
         {
             line = line.Trim();
-            if (string.IsNullOrEmpty(line)) continue;
+            if (!line.StartsWith('{')) continue;
 
             try
             {
                 using var doc = JsonDocument.Parse(line);
                 var root = doc.RootElement;
 
-                string targetPath = root.TryGetProperty("path", out var pathProp) && pathProp.ValueKind == JsonValueKind.String
-                    ? pathProp.GetString() ?? singleTargetFallback ?? string.Empty
-                    : singleTargetFallback ?? string.Empty;
-
-                if (string.IsNullOrEmpty(targetPath)) continue;
+                string targetPath = root.GetProperty("path").GetString()!;
 
                 if (!resultsByPath.TryGetValue(targetPath, out var list))
                 {
@@ -439,9 +603,10 @@ public sealed class YaraXEngine
             }
             catch
             {
-                // Ignore malformed lines
+                ok = false;
             }
         }
+        return ok;
     }
 
     private static void AddEvidenceFromRuleElement(JsonElement ruleEl, List<EvidenceItem> results)
@@ -449,6 +614,7 @@ public sealed class YaraXEngine
         string ruleName = ruleEl.TryGetProperty("identifier", out var idProp)
             ? idProp.GetString() ?? "UnknownRule"
             : "UnknownRule";
+        if (results.Any(e => e.RuleName == ruleName)) return; // found again by a retry
 
         string description = $"命中 YARA-X 特徵規則: {ruleName}";
         int score = 65;
