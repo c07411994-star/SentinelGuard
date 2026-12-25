@@ -5,6 +5,7 @@ namespace SentinelGuard.Core.Engines.L3;
 
 /// <summary>
 /// Safe Process Response Actions (Suspend / Resume / Terminate) with critical OS process guardrails.
+/// Pass the name the user saw as expectedName so a reused PID is never acted on.
 /// </summary>
 public static class ProcessActionService
 {
@@ -17,9 +18,9 @@ public static class ProcessActionService
         "SentinelGuard", "SentinelGuard.UI", "clamd", "freshclam", "yr"
     };
 
-    public static (bool Success, string Message) SuspendProcess(int pid)
+    public static (bool Success, string Message) SuspendProcess(int pid, string? expectedName = null)
     {
-        if (!ValidateTarget(pid, out var processName, out var error))
+        if (!ValidateTarget(pid, expectedName, out var processName, out var error))
             return (false, error);
 
         IntPtr hProc = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid);
@@ -41,9 +42,9 @@ public static class ProcessActionService
         }
     }
 
-    public static (bool Success, string Message) ResumeProcess(int pid)
+    public static (bool Success, string Message) ResumeProcess(int pid, string? expectedName = null)
     {
-        if (!ValidateTarget(pid, out var processName, out var error))
+        if (!ValidateTarget(pid, expectedName, out var processName, out var error))
             return (false, error);
 
         IntPtr hProc = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid);
@@ -65,9 +66,9 @@ public static class ProcessActionService
         }
     }
 
-    public static (bool Success, string Message) TerminateProcess(int pid)
+    public static (bool Success, string Message) TerminateProcess(int pid, string? expectedName = null)
     {
-        if (!ValidateTarget(pid, out var processName, out var error))
+        if (!ValidateTarget(pid, expectedName, out var processName, out var error))
             return (false, error);
 
         try
@@ -94,7 +95,7 @@ public static class ProcessActionService
         }
     }
 
-    private static bool ValidateTarget(int pid, out string processName, out string error)
+    private static bool ValidateTarget(int pid, string? expectedName, out string processName, out string error)
     {
         processName = string.Empty;
         error = string.Empty;
@@ -109,7 +110,17 @@ public static class ProcessActionService
         {
             using var proc = Process.GetProcessById(pid);
             processName = proc.ProcessName;
-            if (ProtectedSystemProcesses.Contains(processName))
+
+            // Alerts stay on screen long after the process exits, and Windows reuses PIDs
+            if (!string.IsNullOrWhiteSpace(expectedName) &&
+                !processName.Equals(TrimExe(expectedName), StringComparison.OrdinalIgnoreCase))
+            {
+                error = $"PID {pid} 已由其他行程 ({processName}) 使用，原行程 {expectedName} 已結束，未執行任何操作。";
+                return false;
+            }
+
+            if (ProtectedSystemProcesses.Contains(processName) &&
+                !NativeProcess.IsImpostor(processName, NativeProcess.TryGetImagePath(pid)))
             {
                 error = $"安全防護攔截：禁止對關鍵系統行程 ({processName}) 執行凍結或終止操作。";
                 return false;
@@ -121,6 +132,12 @@ public static class ProcessActionService
             error = $"找不到 PID {pid}，該行程可能已經結束。";
             return false;
         }
+    }
+
+    private static string TrimExe(string name)
+    {
+        name = name.Trim();
+        return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Xml.Linq;
 using SentinelGuard.Core.Models;
 
@@ -22,7 +21,6 @@ public sealed class SysmonMonitorService : IDisposable
     private const uint EvtSubscribeToFutureEvents = 1;
     private const uint EvtRenderEventXml = 1;
     private const uint TH32CS_SNAPPROCESS = 0x00000002;
-    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
     private readonly SigmaRuleEngine _sigmaEngine;
     private readonly object _stateLock = new();
@@ -295,7 +293,7 @@ public sealed class SysmonMonitorService : IDisposable
 
                         int pid = kv.Key;
                         var (exeName, parentPid) = kv.Value;
-                        string fullPath = TryGetProcessImagePath(pid) ?? exeName;
+                        string fullPath = NativeProcess.TryGetImagePath(pid) ?? exeName;
                         string parentName = current.TryGetValue(parentPid, out var pInfo)
                             ? pInfo.ExeName
                             : (known.TryGetValue(parentPid, out var prevParent) ? prevParent.ExeName : string.Empty);
@@ -309,7 +307,8 @@ public sealed class SysmonMonitorService : IDisposable
                             ParentProcessId = parentPid,
                             Image = fullPath,
                             ParentImage = parentName,
-                            CommandLine = fullPath
+                            // Most Sigma rules match on arguments, so the image path alone would leave them blind
+                            CommandLine = NativeProcess.TryGetCommandLine(pid) ?? fullPath
                         };
 
                         foreach (var alert in _sigmaEngine.Evaluate(ev))
@@ -354,23 +353,6 @@ public sealed class SysmonMonitorService : IDisposable
         return map;
     }
 
-    private static string? TryGetProcessImagePath(int pid)
-    {
-        IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (hProc == IntPtr.Zero) return null;
-
-        try
-        {
-            var sb = new StringBuilder(1024);
-            int size = sb.Capacity;
-            return QueryFullProcessImageNameW(hProc, 0, sb, ref size) ? sb.ToString(0, size) : null;
-        }
-        finally
-        {
-            CloseHandle(hProc);
-        }
-    }
-
     public void Dispose() => Stop();
 
     // ==================== NATIVE WIN32 IMPORTS ====================
@@ -410,12 +392,6 @@ public sealed class SysmonMonitorService : IDisposable
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);

@@ -18,7 +18,15 @@ public sealed class RealtimeMonitorService : IDisposable
     private readonly ScanOrchestrator _orchestrator;
     private readonly object _stateLock = new();
     private readonly List<FileSystemWatcher> _watchers = [];
-    private readonly ConcurrentDictionary<string, DateTime> _recentQueue = new(StringComparer.OrdinalIgnoreCase);
+
+    // Path -> tick of its latest event. An entry exists only while a worker is waiting for that file to go quiet.
+    private readonly ConcurrentDictionary<string, long> _pending = new(StringComparer.OrdinalIgnoreCase);
+
+    // Extracting an archive raises thousands of events; without a cap each would start its own yr.exe at once
+    private readonly SemaphoreSlim _scanSlots = new(Math.Clamp(Environment.ProcessorCount / 4, 1, 3));
+
+    private const int QuietPeriodMs = 800;
+    private const int MaxSettleMs = 30_000;
     private CancellationTokenSource? _cts;
 
     public bool IsRunning { get; private set; }
@@ -106,14 +114,54 @@ public sealed class RealtimeMonitorService : IDisposable
             try { _cts.Dispose(); } catch { }
             _cts = null;
         }
-        _recentQueue.Clear();
+        _pending.Clear();
     }
 
     private void OnFileEvent(object sender, FileSystemEventArgs e) => EnqueueScan(e.FullPath);
     private void OnRenamedEvent(object sender, RenamedEventArgs e) => EnqueueScan(e.FullPath);
     private void OnWatcherError(object sender, ErrorEventArgs e)
     {
-        LogMessage?.Invoke($"即時監控事件緩衝區異常：{e.GetException().Message}");
+        var ex = e.GetException();
+        LogMessage?.Invoke($"即時監控事件緩衝區異常：{ex.Message}");
+
+        // After an overflow the watcher keeps running. After any other error (drive removed, network share dropped)
+        // it is dead, and protection would stay silently off while the UI still shows it as active.
+        if (ex is InternalBufferOverflowException || sender is not FileSystemWatcher dead) return;
+        CancellationToken ct;
+        lock (_stateLock)
+        {
+            if (!IsRunning || _cts is null) return;
+            ct = _cts.Token;
+        }
+        _ = RestartWatcherAsync(dead, ct);
+    }
+
+    private async Task RestartWatcherAsync(FileSystemWatcher watcher, CancellationToken ct)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                lock (_stateLock)
+                {
+                    if (ct.IsCancellationRequested || !_watchers.Contains(watcher)) return;
+                    if (!Directory.Exists(watcher.Path)) continue;
+                    try
+                    {
+                        watcher.EnableRaisingEvents = false;
+                        watcher.EnableRaisingEvents = true;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                }
+                LogMessage?.Invoke($"已恢復監控資料夾：{watcher.Path}");
+                return;
+            }
+        }
+        catch (OperationCanceledException) { }
     }
 
     private void EnqueueScan(string filePath)
@@ -131,33 +179,32 @@ public sealed class RealtimeMonitorService : IDisposable
             ct = _cts.Token;
         }
 
-        // Debounce duplicate FileSystemWatcher bursts within 2 seconds
-        var now = DateTime.UtcNow;
-        if (_recentQueue.TryGetValue(filePath, out var last) && (now - last).TotalSeconds < 2.0)
-        {
-            return;
-        }
-        _recentQueue[filePath] = now;
-
-        // Bound debounce cache size so long-running idle memory stays flat
-        if (_recentQueue.Count > 500)
-        {
-            foreach (var kv in _recentQueue)
-            {
-                if ((now - kv.Value).TotalSeconds > 30.0)
-                {
-                    _recentQueue.TryRemove(kv.Key, out _);
-                }
-            }
-        }
+        // The first event starts a worker; later events only push its deadline back. Dropping them instead would
+        // leave the final content of a slowly written file unscanned.
+        bool isNew = false;
+        _pending.AddOrUpdate(filePath, _ => { isNew = true; return Environment.TickCount64; }, (_, _) => { isNew = false; return Environment.TickCount64; });
+        if (!isNew) return;
 
         _ = Task.Run(async () =>
         {
+            bool slotTaken = false;
             try
             {
-                // Brief settle delay so writer finishes flushing file handle
-                await Task.Delay(600, ct);
-                if (ct.IsCancellationRequested || !File.Exists(filePath)) return;
+                long startedAt = Environment.TickCount64;
+                while (_pending.TryGetValue(filePath, out long lastEvent))
+                {
+                    long now = Environment.TickCount64;
+                    long wait = QuietPeriodMs - (now - lastEvent);
+                    if (wait <= 0 || now - startedAt >= MaxSettleMs) break;
+                    await Task.Delay((int)wait, ct);
+                }
+
+                await _scanSlots.WaitAsync(ct);
+                slotTaken = true;
+
+                // From here on, a new event starts a new worker and therefore a rescan
+                _pending.TryRemove(filePath, out _);
+                if (!File.Exists(filePath)) return;
 
                 var report = await _orchestrator.ScanFileAsync(filePath, forceDeepScan: false, cancellationToken: ct);
 
@@ -188,7 +235,14 @@ public sealed class RealtimeMonitorService : IDisposable
             {
                 // Clean shutdown
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogMessage?.Invoke($"即時掃描失敗：{Path.GetFileName(filePath)}（{ex.Message}）");
+            }
+            finally
+            {
+                if (slotTaken) _scanSlots.Release();
+            }
         }, ct);
     }
 

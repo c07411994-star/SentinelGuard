@@ -22,7 +22,12 @@ public sealed class ScanCacheService : IDisposable
         public int RiskScore { get; set; }
         public int ThreatLevel { get; set; }
         public long CachedAtUtcTicks { get; set; }
+        public string EngineStamp { get; set; } = string.Empty;
+        public string ClamDbStamp { get; set; } = string.Empty;
     }
+
+    /// <summary>Stored for verdicts where ClamAV is deliberately not consulted (trusted signature, media).</summary>
+    public const string ClamNotApplicable = "n/a";
 
     private const int MaxEntries = 50_000;
     private static readonly TimeSpan EntryTtl = TimeSpan.FromDays(7);
@@ -47,10 +52,21 @@ public sealed class ScanCacheService : IDisposable
             {
                 FlushIfDirty();
             }
-        }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+        }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
     }
 
-    public bool TryGetCachedCleanReport(string filePath, long fileSize, long lastWriteUtcTicks, out FileScanReport? report)
+    /// <param name="engineStamp">Identifies the current rules and engine settings; a verdict from any other set is stale.</param>
+    /// <param name="requiredClamDbStamp">
+    /// When ClamAV can scan right now, the current database stamp: verdicts reached without ClamAV or with an older
+    /// database are then rejected. Null accepts them.
+    /// </param>
+    public bool TryGetCachedCleanReport(
+        string filePath,
+        long fileSize,
+        long lastWriteUtcTicks,
+        out FileScanReport? report,
+        string engineStamp = "",
+        string? requiredClamDbStamp = null)
     {
         report = null;
         if (string.IsNullOrWhiteSpace(filePath) || fileSize < 0)
@@ -64,6 +80,14 @@ public sealed class ScanCacheService : IDisposable
         }
 
         if (entry.FileSize != fileSize || entry.LastWriteUtcTicks != lastWriteUtcTicks || entry.ThreatLevel != 0)
+        {
+            return false;
+        }
+
+        if (!string.Equals(entry.EngineStamp ?? string.Empty, engineStamp, StringComparison.Ordinal) ||
+            (requiredClamDbStamp is not null &&
+             entry.ClamDbStamp != ClamNotApplicable &&
+             !string.Equals(entry.ClamDbStamp, requiredClamDbStamp, StringComparison.Ordinal)))
         {
             return false;
         }
@@ -92,12 +116,13 @@ public sealed class ScanCacheService : IDisposable
         return true;
     }
 
-    public void UpsertCleanReport(FileScanReport report, long lastWriteUtcTicks)
+    public void UpsertCleanReport(FileScanReport report, long lastWriteUtcTicks, string engineStamp = "", string clamDbStamp = "")
     {
         if (report is null ||
             string.IsNullOrWhiteSpace(report.FilePath) ||
             report.ThreatLevel != ThreatLevel.Clean ||
-            !string.IsNullOrEmpty(report.ErrorMessage))
+            report.IsIncomplete ||
+            report.NotScanned)
         {
             return;
         }
@@ -113,7 +138,9 @@ public sealed class ScanCacheService : IDisposable
             Entropy = report.Entropy,
             RiskScore = report.RiskScore,
             ThreatLevel = (int)report.ThreatLevel,
-            CachedAtUtcTicks = DateTime.UtcNow.Ticks
+            CachedAtUtcTicks = DateTime.UtcNow.Ticks,
+            EngineStamp = engineStamp,
+            ClamDbStamp = clamDbStamp
         };
         Interlocked.Increment(ref _writeVersion);
     }

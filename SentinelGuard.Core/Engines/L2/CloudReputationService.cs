@@ -8,7 +8,7 @@ namespace SentinelGuard.Core.Engines.L2;
 /// <summary>
 /// Privacy-First (Hash-Only) Cloud Threat Reputation Service.
 /// NEVER uploads user files — only queries SHA-256 hash against:
-/// 1. abuse.ch MalwareBazaar (free public API)
+/// 1. abuse.ch MalwareBazaar (optional, requires a free abuse.ch Auth-Key: anonymous queries are rejected)
 /// 2. VirusTotal v3 (optional, requires user-provided API key)
 /// </summary>
 public sealed class CloudReputationService
@@ -23,13 +23,15 @@ public sealed class CloudReputationService
 
     private readonly ConcurrentDictionary<string, (EvidenceItem? Result, DateTime CachedAtUtc)> _memoryCache = new(StringComparer.OrdinalIgnoreCase);
 
-    public async Task<EvidenceItem?> LookupHashAsync(string sha256, string? virusTotalApiKey = null, CancellationToken cancellationToken = default)
+    public async Task<EvidenceItem?> LookupHashAsync(string sha256, string? virusTotalApiKey = null, string? abuseChAuthKey = null, CancellationToken cancellationToken = default)
     {
         if (!IsValidSha256(sha256)) return null;
 
         string normalizedHash = sha256.Trim().ToLowerInvariant();
         bool hasVtKey = !string.IsNullOrWhiteSpace(virusTotalApiKey);
-        string cacheKey = hasVtKey ? $"{normalizedHash}|vt" : $"{normalizedHash}|mb";
+        bool hasMbKey = !string.IsNullOrWhiteSpace(abuseChAuthKey);
+        if (!hasVtKey && !hasMbKey) return null;
+        string cacheKey = $"{normalizedHash}|{(hasMbKey ? "mb" : "")}{(hasVtKey ? "vt" : "")}";
 
         var now = DateTime.UtcNow;
         if (_memoryCache.TryGetValue(cacheKey, out var cached) && (now - cached.CachedAtUtc) < CacheTtl)
@@ -37,9 +39,14 @@ public sealed class CloudReputationService
             return cached.Result;
         }
 
-        var (mbResult, mbDefinitive) = await QueryMalwareBazaarAsync(normalizedHash, cancellationToken);
-        EvidenceItem? result = mbResult;
-        bool definitive = mbDefinitive;
+        // Only a configured source can make the outcome inconclusive. Otherwise a VirusTotal "not found" would
+        // never be cached and every rescan would burn the user's small daily quota.
+        EvidenceItem? result = null;
+        bool definitive = true;
+        if (hasMbKey)
+        {
+            (result, definitive) = await QueryMalwareBazaarAsync(normalizedHash, abuseChAuthKey!.Trim(), cancellationToken);
+        }
 
         if (result is null && hasVtKey)
         {
@@ -91,7 +98,7 @@ public sealed class CloudReputationService
         return true;
     }
 
-    private static async Task<(EvidenceItem? Hit, bool Definitive)> QueryMalwareBazaarAsync(string sha256, CancellationToken cancellationToken)
+    private static async Task<(EvidenceItem? Hit, bool Definitive)> QueryMalwareBazaarAsync(string sha256, string authKey, CancellationToken cancellationToken)
     {
         try
         {
@@ -101,7 +108,10 @@ public sealed class CloudReputationService
                 ["hash"] = sha256
             });
 
-            using var resp = await Http.PostAsync("https://mb-api.abuse.ch/api/v1/", content, cancellationToken);
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://mb-api.abuse.ch/api/v1/") { Content = content };
+            req.Headers.Add("Auth-Key", authKey);
+
+            using var resp = await Http.SendAsync(req, cancellationToken);
             if (!resp.IsSuccessStatusCode) return (null, false);
 
             var json = await resp.Content.ReadAsStringAsync(cancellationToken);

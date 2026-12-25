@@ -1,8 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 using SentinelGuard.Core.Engines.L0;
 using SentinelGuard.Core.Engines.L1;
 using SentinelGuard.Core.Engines.L2;
@@ -85,6 +83,42 @@ public sealed class ScanOrchestrator : IDisposable
         AutoUpdater = new AutoUpdateService(this);
         AppUpdater = new AppUpdateService();
     }
+
+    private static string OversizeReason(int limitMb) => $"檔案超過 {limitMb} MB 掃描上限";
+
+    private sealed record StampSnapshot(string Rules, string ClamDb, long ExpiresAtTick);
+    private StampSnapshot? _stampSnapshot;
+
+    // Listing rule and database files for every scanned file would be wasteful, so remember the result briefly.
+    private StampSnapshot GetStampSnapshot()
+    {
+        var snapshot = Volatile.Read(ref _stampSnapshot);
+        if (snapshot is null || Environment.TickCount64 >= snapshot.ExpiresAtTick)
+        {
+            snapshot = new StampSnapshot(YaraX.GetRuleSetStamp(), ClamAv.GetDatabaseStamp(), Environment.TickCount64 + 2000);
+            Volatile.Write(ref _stampSnapshot, snapshot);
+        }
+        return snapshot;
+    }
+
+    private string GetClamDbStamp() => GetStampSnapshot().ClamDb;
+
+    /// <summary>
+    /// Identifies everything that can change a clean verdict: this build's heuristics, the YARA rules and the
+    /// engine switches. Cached results from any other combination are rescanned.
+    /// </summary>
+    private string GetEngineStamp()
+    {
+        var s = Settings.Current;
+        static char Flag(bool on) => on ? '1' : '0';
+        return string.Concat(
+            typeof(ScanOrchestrator).Module.ModuleVersionId.ToString("N"), "|",
+            s.EnableYaraX && YaraX.IsAvailable ? GetStampSnapshot().Rules : "no-yara", "|",
+            new string([Flag(s.EnablePeHeuristics), Flag(s.TrustValidSignedBinaries), Flag(s.SkipMediaFilesInQuickScan), Flag(s.EnableCloudHashLookup)]));
+    }
+
+    private string? GetRequiredClamDbStamp(bool clamdUp) =>
+        clamdUp && Settings.Current.EnableClamAv && ClamAv.IsInstalled ? GetClamDbStamp() : null;
 
     public async Task<EngineHealthStatus> GetHealthStatusAsync(CancellationToken cancellationToken = default)
     {
@@ -189,10 +223,11 @@ public sealed class ScanOrchestrator : IDisposable
         List<EvidenceItem>? precomputedYaraHits = null,
         bool skipIndividualYara = false,
         bool quickScanMode = false,
+        bool yaraBatchIncomplete = false,
         CancellationToken cancellationToken = default)
     {
         var sw = Stopwatch.StartNew();
-        var report = new FileScanReport { FilePath = filePath };
+        var report = new FileScanReport { FilePath = filePath, IsIncomplete = yaraBatchIncomplete };
 
         try
         {
@@ -214,14 +249,18 @@ public sealed class ScanOrchestrator : IDisposable
             long maxBytes = sizeLimitMb * 1024L * 1024L;
             if (fi.Length == 0 || fi.Length > maxBytes)
             {
+                if (fi.Length > 0) report.SkipReason = OversizeReason(sizeLimitMb);
                 report.ScanDurationMs = sw.ElapsedMilliseconds;
                 return report;
             }
 
             // === L0: Persistent Clean Cache ===
             long mtimeTicks = fi.LastWriteTimeUtc.Ticks;
+            string engineStamp = GetEngineStamp();
+            string clamDbStamp = string.Empty; // set only once ClamAV has actually given a verdict
             if (!forceDeepScan && Settings.Current.EnableHashCache &&
-                Cache.TryGetCachedCleanReport(filePath, fi.Length, mtimeTicks, out var cached) &&
+                Cache.TryGetCachedCleanReport(filePath, fi.Length, mtimeTicks, out var cached, engineStamp,
+                    GetRequiredClamDbStamp(clamdAvailableHint ?? ClamAv.IsManagedClamdRunning)) &&
                 cached is not null)
             {
                 cached.ScanDurationMs = sw.ElapsedMilliseconds;
@@ -234,7 +273,7 @@ public sealed class ScanOrchestrator : IDisposable
                 report.ThreatLevel = ThreatLevel.Clean;
                 if (Settings.Current.EnableHashCache)
                 {
-                    Cache.UpsertCleanReport(report, mtimeTicks);
+                    Cache.UpsertCleanReport(report, mtimeTicks, engineStamp, ScanCacheService.ClamNotApplicable);
                 }
                 return report;
             }
@@ -280,33 +319,43 @@ public sealed class ScanOrchestrator : IDisposable
                 }
                 else if (!skipIndividualYara)
                 {
-                    var yaraHits = await YaraX.ScanFileAsync(filePath, Settings.Current.LowCpuModeEnabled, cancellationToken);
+                    var (yaraHits, completed) = await YaraX.ScanFileWithStatusAsync(filePath, Settings.Current.LowCpuModeEnabled, cancellationToken);
                     report.Evidences.AddRange(yaraHits);
+                    report.IsIncomplete |= !completed;
                 }
             }
 
             // === L2: ClamAV (clamd RAM daemon or fallback clamscan) ===
-            if (!fastTrustedSkip && Settings.Current.EnableClamAv && ClamAv.IsInstalled)
+            if (fastTrustedSkip)
             {
+                clamDbStamp = ScanCacheService.ClamNotApplicable;
+            }
+            else if (Settings.Current.EnableClamAv && ClamAv.IsInstalled)
+            {
+                string dbStampBeforeScan = GetClamDbStamp();
                 bool clamdUp = clamdAvailableHint ?? await ClamAv.PingClamdAsync(
                     Settings.Current.ClamdHost, Settings.Current.ClamdPort, cancellationToken);
 
                 if (clamdUp && (!quickScanMode || fi.Length <= 25L * 1024 * 1024))
                 {
-                    var clamHit = await ClamAv.ScanFileViaClamdAsync(
+                    var (clamHit, completed) = await ClamAv.ScanFileViaClamdAsync(
                         filePath, Settings.Current.ClamdHost, Settings.Current.ClamdPort, cancellationToken);
                     if (clamHit is not null)
                     {
                         report.Evidences.Add(clamHit);
                     }
+                    report.IsIncomplete |= !completed;
+                    if (completed) clamDbStamp = dbStampBeforeScan;
                 }
                 else if ((forceDeepScan || Settings.Current.UseClamScanFallback) && ClamAv.HasVirusDatabase())
                 {
-                    var fallbackHit = await ClamAv.ScanFileViaClamScanFallbackAsync(filePath, cancellationToken);
+                    var (fallbackHit, completed) = await ClamAv.ScanFileViaClamScanFallbackAsync(filePath, cancellationToken);
                     if (fallbackHit is not null)
                     {
                         report.Evidences.Add(fallbackHit);
                     }
+                    report.IsIncomplete |= !completed;
+                    if (completed) clamDbStamp = dbStampBeforeScan;
                 }
             }
 
@@ -322,7 +371,7 @@ public sealed class ScanOrchestrator : IDisposable
             if (Settings.Current.EnableCloudHashLookup && (!fastTrustedSkip || report.Evidences.Count > 0))
             {
                 var cloudHit = await Cloud.LookupHashAsync(
-                    report.Sha256, Settings.Current.VirusTotalApiKey, cancellationToken);
+                    report.Sha256, Settings.Current.VirusTotalApiKey, Settings.Current.AbuseChAuthKey, cancellationToken);
                 if (cloudHit is not null)
                 {
                     report.Evidences.Add(cloudHit);
@@ -336,7 +385,7 @@ public sealed class ScanOrchestrator : IDisposable
 
             if (report.ThreatLevel == ThreatLevel.Clean && Settings.Current.EnableHashCache)
             {
-                Cache.UpsertCleanReport(report, mtimeTicks);
+                Cache.UpsertCleanReport(report, mtimeTicks, engineStamp, clamDbStamp);
             }
         }
         catch (OperationCanceledException)
@@ -474,6 +523,11 @@ public sealed class ScanOrchestrator : IDisposable
 
         onProgress?.Invoke(new ScanProgressInfo { TotalFiles = total, ScannedFiles = 0, CurrentFile = $"L0 快取預篩選中（共 {total} 個目標檔）..." });
 
+        bool clamdUp = Settings.Current.EnableClamAv && ClamAv.IsInstalled &&
+                       await ClamAv.PingClamdAsync(Settings.Current.ClamdHost, Settings.Current.ClamdPort, cancellationToken);
+        string engineStamp = GetEngineStamp();
+        string? requiredClamStamp = GetRequiredClamDbStamp(clamdUp);
+
         // === Phase 1: Instant L0 Cache Pre-Filter ===
         var uncachedFiles = new List<string>();
         var yaraCandidates = new List<string>();
@@ -488,12 +542,16 @@ public sealed class ScanOrchestrator : IDisposable
                 var fi = new FileInfo(file);
                 if (!fi.Exists || fi.Length == 0 || fi.Length > maxBytes)
                 {
+                    if (fi.Exists && fi.Length > maxBytes)
+                    {
+                        reports.Add(new FileScanReport { FilePath = file, FileSize = fi.Length, SkipReason = OversizeReason(sizeLimitMb) });
+                    }
                     Interlocked.Increment(ref scanned);
                     continue;
                 }
 
                 if (!forceDeepScan && Settings.Current.EnableHashCache &&
-                    Cache.TryGetCachedCleanReport(file, fi.Length, fi.LastWriteTimeUtc.Ticks, out var cached) &&
+                    Cache.TryGetCachedCleanReport(file, fi.Length, fi.LastWriteTimeUtc.Ticks, out var cached, engineStamp, requiredClamStamp) &&
                     cached is not null)
                 {
                     reports.Add(cached);
@@ -508,8 +566,9 @@ public sealed class ScanOrchestrator : IDisposable
                     yaraCandidates.Add(file);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                reports.Add(new FileScanReport { FilePath = file, ErrorMessage = ex.Message });
                 Interlocked.Increment(ref scanned);
             }
         }
@@ -526,6 +585,7 @@ public sealed class ScanOrchestrator : IDisposable
 
         // === Phase 2: ONE Batched YARA-X Scan (--compiled-rules + --scan-list) ===
         var batchYaraMap = new Dictionary<string, List<EvidenceItem>>(StringComparer.OrdinalIgnoreCase);
+        var yaraIncompleteFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool usedBatchYara = false;
 
         if (Settings.Current.EnableYaraX && YaraX.IsAvailable && yaraCandidates.Count > 0)
@@ -536,7 +596,8 @@ public sealed class ScanOrchestrator : IDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var chunk = yaraCandidates.Skip(i).Take(chunkSize).ToList();
-                var chunkHits = await YaraX.ScanBatchAsync(chunk, lowCpu, cancellationToken);
+                var (chunkHits, completed) = await YaraX.ScanBatchWithStatusAsync(chunk, lowCpu, cancellationToken);
+                if (!completed) yaraIncompleteFiles.UnionWith(chunk);
                 foreach (var kv in chunkHits)
                 {
                     batchYaraMap[kv.Key] = kv.Value;
@@ -545,9 +606,6 @@ public sealed class ScanOrchestrator : IDisposable
         }
 
         // === Phase 3: L0 Authenticode + L1 PE/Script + L2 ClamAV/Cloud ===
-        bool clamdUp = Settings.Current.EnableClamAv && ClamAv.IsInstalled &&
-                       await ClamAv.PingClamdAsync(Settings.Current.ClamdHost, Settings.Current.ClamdPort, cancellationToken);
-
         var parallelOpts = new ParallelOptions
         {
             MaxDegreeOfParallelism = lowCpu ? Math.Clamp(Environment.ProcessorCount / 3, 2, 4) : Math.Clamp(Environment.ProcessorCount / 2, 2, 6),
@@ -564,6 +622,7 @@ public sealed class ScanOrchestrator : IDisposable
                 precomputedYaraHits: yaraHits,
                 skipIndividualYara: usedBatchYara,
                 quickScanMode: quickScanMode,
+                yaraBatchIncomplete: yaraIncompleteFiles.Contains(file),
                 cancellationToken: ct);
             reports.Add(r);
 
@@ -700,7 +759,7 @@ public sealed class ScanOrchestrator : IDisposable
         {
             try
             {
-                string? path = TryGetProcessPath(proc.Id);
+                string? path = proc.Id <= 4 ? null : NativeProcess.TryGetImagePath(proc.Id);
                 if (!string.IsNullOrWhiteSpace(path))
                 {
                     var normalizedProcPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
@@ -718,24 +777,6 @@ public sealed class ScanOrchestrator : IDisposable
         }
 
         return paths.ToList();
-    }
-
-    private static string? TryGetProcessPath(int pid)
-    {
-        if (pid <= 4) return null;
-        IntPtr hProc = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-        if (hProc == IntPtr.Zero) return null;
-
-        try
-        {
-            var sb = new StringBuilder(1024);
-            int size = sb.Capacity;
-            return QueryFullProcessImageNameW(hProc, 0, sb, ref size) ? sb.ToString(0, size) : null;
-        }
-        finally
-        {
-            CloseHandle(hProc);
-        }
     }
 
     private static ThreatLevel ClassifyScore(int score) => score switch
@@ -771,8 +812,7 @@ public sealed class ScanOrchestrator : IDisposable
         var candidates = new[]
         {
             Path.Combine(AppContext.BaseDirectory, "rules"),
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "rules")),
-            Path.Combine(Environment.CurrentDirectory, "rules")
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "rules"))
         };
 
         var found = candidates.FirstOrDefault(dir =>
@@ -792,6 +832,9 @@ public sealed class ScanOrchestrator : IDisposable
         ExtractEmbeddedResourceIfMissing(
             "SentinelGuard.Core.DefaultRules.sentinel_core.yar",
             Path.Combine(yaraDir, "sentinel_core.yar"));
+        ExtractEmbeddedResourceIfMissing(
+            "SentinelGuard.Core.DefaultRules.sentinel_personal_threats.yar",
+            Path.Combine(yaraDir, "sentinel_personal_threats.yar"));
         ExtractEmbeddedResourceIfMissing(
             "SentinelGuard.Core.DefaultRules.windows_behavior_rules.json",
             Path.Combine(sigmaDir, "windows_behavior_rules.json"));
@@ -824,13 +867,4 @@ public sealed class ScanOrchestrator : IDisposable
         ClamAv.StopManagedClamd();
         Cache.Dispose();
     }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr hObject);
 }

@@ -38,9 +38,26 @@ public sealed class FileScanReport
     public DateTime ScannedAtUtc { get; set; } = DateTime.UtcNow;
     public string ErrorMessage { get; set; } = string.Empty;
 
-    public string Summary => Evidences.Count == 0
-        ? (IsSignatureValid ? $"已驗證數位簽章 ({SignerName})" : "未偵測到已知威脅或異常特徵")
-        : string.Join(" | ", Evidences.Select(e => $"{e.Engine}: {e.RuleName}"));
+    /// <summary>Why the content was not inspected (e.g. over the size limit). Empty when it was scanned.</summary>
+    public string SkipReason { get; set; } = string.Empty;
+
+    /// <summary>True when an enabled engine failed or timed out, so a clean verdict is not conclusive.</summary>
+    public bool IsIncomplete { get; set; }
+
+    /// <summary>True when the file was not actually inspected and must not be presented as safe.</summary>
+    public bool NotScanned => Evidences.Count == 0 && (SkipReason.Length > 0 || ErrorMessage.Length > 0);
+
+    public string Summary
+    {
+        get
+        {
+            if (Evidences.Count > 0) return string.Join(" | ", Evidences.Select(e => $"{e.Engine}: {e.RuleName}"));
+            if (ErrorMessage.Length > 0) return $"無法掃描：{ErrorMessage}";
+            if (SkipReason.Length > 0) return $"未掃描：{SkipReason}";
+            var text = IsSignatureValid ? $"已驗證數位簽章 ({SignerName})" : "未偵測到已知威脅或異常特徵";
+            return IsIncomplete ? $"{text}（部分引擎未完成，下次會重新掃描）" : text;
+        }
+    }
 
     public string ThreatLevelDisplay => ThreatLevel switch
     {
@@ -48,7 +65,7 @@ public sealed class FileScanReport
         ThreatLevel.High => "高風險",
         ThreatLevel.Medium => "中度可疑",
         ThreatLevel.Low => "低度提醒",
-        _ => "安全"
+        _ => NotScanned ? "未掃描" : "安全"
     };
 }
 
@@ -219,6 +236,7 @@ public sealed class AppSettings
     public bool UseClamScanFallback { get; set; } = false;
     public bool EnableCloudHashLookup { get; set; } = false;
     public string VirusTotalApiKey { get; set; } = string.Empty;
+    public string AbuseChAuthKey { get; set; } = string.Empty;
     public string ClamdHost { get; set; } = "127.0.0.1";
     public int ClamdPort { get; set; } = 3310;
     public string CustomClamAvDir { get; set; } = string.Empty;

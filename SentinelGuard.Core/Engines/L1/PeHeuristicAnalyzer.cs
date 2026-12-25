@@ -112,9 +112,10 @@ public sealed class PeHeuristicAnalyzer
             }
 
             // 4. Script heuristic inspection
-            if (ScriptExtensions.Contains(ext) && bytesRead <= 2 * 1024 * 1024)
+            // Oversized scripts are inspected up to the limit rather than skipped, so padding is not a bypass
+            if (ScriptExtensions.Contains(ext))
             {
-                var text = Encoding.UTF8.GetString(span);
+                var text = DecodeScript(span[..Math.Min(bytesRead, 2 * 1024 * 1024)]);
                 AnalyzeScriptContent(text, ext, evidences);
             }
 
@@ -124,6 +125,20 @@ public sealed class PeHeuristicAnalyzer
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
+    }
+
+    /// <summary>
+    /// Decodes script text honouring UTF-16, which PowerShell and WSH run natively. Read as UTF-8, every keyword
+    /// would be interleaved with NULs and match nothing.
+    /// </summary>
+    private static string DecodeScript(ReadOnlySpan<byte> data)
+    {
+        if (data.Length >= 2)
+        {
+            if (data[0] == 0xFF && data[1] == 0xFE) return Encoding.Unicode.GetString(data[2..]);
+            if (data[0] == 0xFE && data[1] == 0xFF) return Encoding.BigEndianUnicode.GetString(data[2..]);
+        }
+        return Encoding.UTF8.GetString(data);
     }
 
     private static void CheckDoubleExtension(string fileName, List<EvidenceItem> evidences)

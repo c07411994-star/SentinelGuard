@@ -114,6 +114,7 @@ public sealed class SettingsService
         s.AutoUpdateIntervalHours = Math.Clamp(s.AutoUpdateIntervalHours <= 0 ? 12 : s.AutoUpdateIntervalHours, 4, 168);
         s.ClamdIdleSleepMinutes = Math.Clamp(s.ClamdIdleSleepMinutes, 0, 1440);
         s.VirusTotalApiKey ??= string.Empty;
+        s.AbuseChAuthKey ??= string.Empty;
         s.CustomClamAvDir ??= string.Empty;
         s.CustomYaraXPath ??= string.Empty;
         return s;

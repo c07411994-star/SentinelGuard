@@ -49,12 +49,15 @@ public sealed class NetworkMonitorService : IDisposable
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
+    // Absolute path: a bare "netsh.exe" is also looked up next to our own executable, and this one runs elevated
+    private static readonly string NetshPath = Path.Combine(Environment.SystemDirectory, "netsh.exe");
+
     private readonly string _seedBlocklistFile;
     private readonly string _cachedBlocklistFile;
     private readonly string _firewallRulesFile;
     private readonly object _fwLock = new();
     private readonly object _stateLock = new();
-    private readonly ConcurrentDictionary<string, string> _maliciousIps = new(StringComparer.OrdinalIgnoreCase);
+    private volatile ConcurrentDictionary<string, string> _maliciousIps = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTime> _alertedKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<int, (string Name, string Path, DateTime CachedAt)> _procCache = new();
 
@@ -95,20 +98,29 @@ public sealed class NetworkMonitorService : IDisposable
             // Initial immediate snapshot
             RefreshSnapshotSafe();
 
-            // Gently check online threat feed refresh ~20s after startup if cache is missing or older than 24h
+            // Refresh the online threat feed ~20s after startup, then keep it current: a tray app can run for weeks
             _ = Task.Run(async () =>
             {
-                try
+                var delay = TimeSpan.FromSeconds(20);
+                while (!ct.IsCancellationRequested)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(20), ct);
-                    bool needFeedUpdate = !File.Exists(_cachedBlocklistFile) ||
-                        (DateTime.UtcNow - File.GetLastWriteTimeUtc(_cachedBlocklistFile)).TotalHours >= 24;
-                    if (needFeedUpdate)
+                    try
                     {
-                        await UpdateThreatFeedAsync(ct);
+                        await Task.Delay(delay, ct);
+                        delay = TimeSpan.FromHours(1);
+                        bool needFeedUpdate = !File.Exists(_cachedBlocklistFile) ||
+                            (DateTime.UtcNow - File.GetLastWriteTimeUtc(_cachedBlocklistFile)).TotalHours >= 24;
+                        if (needFeedUpdate)
+                        {
+                            await UpdateThreatFeedAsync(ct);
+                        }
                     }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch { }
                 }
-                catch { }
             }, ct);
 
             while (!ct.IsCancellationRequested)
@@ -243,7 +255,7 @@ public sealed class NetworkMonitorService : IDisposable
         };
 
         var downloaded = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        int succeededFeeds = 0;
+        var failedFeeds = new HashSet<string>(sources.Select(s => s.Name), StringComparer.Ordinal);
 
         foreach (var (name, url) in sources)
         {
@@ -267,7 +279,7 @@ public sealed class NetworkMonitorService : IDisposable
                         downloaded[ipToken] = name;
                     }
                 }
-                succeededFeeds++;
+                failedFeeds.Remove(name);
             }
             catch
             {
@@ -280,16 +292,27 @@ public sealed class NetworkMonitorService : IDisposable
             return (false, $"無法連線至外部惡意 IP 情報源，目前繼續使用離線名單（共 {_maliciousIps.Count:N0} 筆）。");
         }
 
+        // One feed being down must not drop the entries it supplied last time
+        foreach (var kv in _maliciousIps)
+        {
+            if (failedFeeds.Contains(kv.Value)) downloaded.TryAdd(kv.Key, kv.Value);
+        }
+
         string? tmpFile = null;
         try
         {
+            // Rebuild instead of merging: addresses the feeds delisted get reassigned to innocent hosts
+            var refreshed = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LoadFileIntoMap(_seedBlocklistFile, refreshed);
+
             var sb = new StringBuilder();
             sb.AppendLine($"# Updated UTC: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}");
             foreach (var kv in downloaded)
             {
                 sb.AppendLine($"{kv.Key} # {kv.Value}");
-                _maliciousIps[kv.Key] = kv.Value;
+                refreshed[kv.Key] = kv.Value;
             }
+            _maliciousIps = refreshed;
 
             var dir = Path.GetDirectoryName(_cachedBlocklistFile);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
@@ -299,7 +322,7 @@ public sealed class NetworkMonitorService : IDisposable
             tmpFile = null;
             LastFeedUpdateUtc = DateTime.UtcNow;
 
-            var msg = $"惡意 IP 情報更新完成（成功同步 {succeededFeeds} 個公開情報源，現有 {_maliciousIps.Count:N0} 筆惡意 C2 IP）。";
+            var msg = $"惡意 IP 情報更新完成（成功同步 {sources.Length - failedFeeds.Count} 個公開情報源，現有 {_maliciousIps.Count:N0} 筆惡意 C2 IP）。";
             LogMessage?.Invoke(msg);
             return (true, msg);
         }
@@ -378,7 +401,9 @@ public sealed class NetworkMonitorService : IDisposable
 
         var fileName = Path.GetFileName(fullPath);
         var selfPath = Environment.ProcessPath;
-        if (ProtectedSystemExecutables.Contains(fileName) ||
+        bool isProtected = ProtectedSystemExecutables.Contains(fileName) &&
+            !NativeProcess.IsImpostor(Path.GetFileNameWithoutExtension(fileName), fullPath);
+        if (isProtected ||
             (!string.IsNullOrEmpty(selfPath) && fullPath.Equals(Path.GetFullPath(selfPath), StringComparison.OrdinalIgnoreCase)))
         {
             return (false, $"安全護欄攔截：禁止封鎖系統關鍵核心或防毒主程式 ({fileName})，避免造成系統斷網。");
@@ -490,7 +515,7 @@ public sealed class NetworkMonitorService : IDisposable
             {
                 StartInfo = new ProcessStartInfo
                 {
-                    FileName = "netsh.exe",
+                    FileName = NetshPath,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
@@ -536,7 +561,7 @@ public sealed class NetworkMonitorService : IDisposable
         {
             using var proc = Process.Start(new ProcessStartInfo
             {
-                FileName = "netsh.exe",
+                FileName = NetshPath,
                 Arguments = arguments,
                 UseShellExecute = true,
                 Verb = "runas",
@@ -663,15 +688,15 @@ public sealed class NetworkMonitorService : IDisposable
 
     private void LoadBlocklistsFromDisk()
     {
-        LoadFileIntoMap(_seedBlocklistFile);
+        LoadFileIntoMap(_seedBlocklistFile, _maliciousIps);
         if (File.Exists(_cachedBlocklistFile))
         {
-            LoadFileIntoMap(_cachedBlocklistFile);
+            LoadFileIntoMap(_cachedBlocklistFile, _maliciousIps);
             LastFeedUpdateUtc = File.GetLastWriteTimeUtc(_cachedBlocklistFile);
         }
     }
 
-    private void LoadFileIntoMap(string path)
+    private static void LoadFileIntoMap(string path, ConcurrentDictionary<string, string> map)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
         try
@@ -693,7 +718,7 @@ public sealed class NetworkMonitorService : IDisposable
                 if (IPAddress.TryParse(ipPart, out var parsed) &&
                     parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
                 {
-                    _maliciousIps[ipPart] = string.IsNullOrEmpty(reason) ? "Malicious C2 IP" : reason;
+                    map[ipPart] = string.IsNullOrEmpty(reason) ? "Malicious C2 IP" : reason;
                 }
             }
         }
@@ -766,7 +791,7 @@ public sealed class NetworkMonitorService : IDisposable
         {
             using var proc = Process.GetProcessById(pid);
             name = proc.ProcessName;
-            path = TryGetProcessPath(pid) ?? string.Empty;
+            path = NativeProcess.TryGetImagePath(pid) ?? string.Empty;
         }
         catch { }
 
@@ -865,22 +890,6 @@ public sealed class NetworkMonitorService : IDisposable
         _ => state.ToString()
     };
 
-    private static string? TryGetProcessPath(int pid)
-    {
-        IntPtr hProc = OpenProcess(0x1000, false, pid);
-        if (hProc == IntPtr.Zero) return null;
-        try
-        {
-            var sb = new StringBuilder(1024);
-            int size = sb.Capacity;
-            return QueryFullProcessImageNameW(hProc, 0, sb, ref size) ? sb.ToString(0, size) : null;
-        }
-        finally
-        {
-            CloseHandle(hProc);
-        }
-    }
-
     public void Dispose() => Stop();
 
     [StructLayout(LayoutKind.Sequential)]
@@ -897,13 +906,4 @@ public sealed class NetworkMonitorService : IDisposable
     [DllImport("iphlpapi.dll", SetLastError = true)]
     private static extern uint GetExtendedTcpTable(
         IntPtr pTcpTable, ref int pdwSize, bool bOrder, int ulAf, int tableClass, uint reserved);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr hObject);
 }

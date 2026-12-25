@@ -106,16 +106,9 @@ public sealed class QuarantineService
                 ArrayPool<byte>.Shared.Return(buffer);
             }
 
-            // Remove read-only flag if present, then delete original file
-            try
-            {
-                File.SetAttributes(fullSourcePath, FileAttributes.Normal);
-            }
-            catch { }
-
-            File.Delete(fullSourcePath);
-
-            var sha256ToStore = !string.IsNullOrWhiteSpace(report.Sha256) ? report.Sha256 : computedSha256;
+            // Always record the hash of the bytes actually vaulted: the file may have changed since it was
+            // scanned, and a stale report hash would make the integrity check reject every later restore.
+            var sha256ToStore = computedSha256;
             var record = new QuarantineRecord
             {
                 Id = id,
@@ -123,7 +116,7 @@ public sealed class QuarantineService
                 OriginalFileName = string.IsNullOrWhiteSpace(report.FileName) ? Path.GetFileName(fullSourcePath) : report.FileName,
                 VaultFilePath = vaultBlobPath,
                 Sha256 = sha256ToStore,
-                OriginalSize = encryptedSourceSize > 0 ? encryptedSourceSize : report.FileSize,
+                OriginalSize = encryptedSourceSize,
                 RiskScore = report.RiskScore,
                 ThreatLevel = report.ThreatLevel,
                 DetectionSummary = report.Summary,
@@ -135,10 +128,26 @@ public sealed class QuarantineService
 
             lock (_lock)
             {
+                // The decryption key lives only in the index, so it must be on disk BEFORE the original is
+                // deleted. Otherwise a failed index write would destroy the user's file for good.
                 var list = LoadIndexUnsafe();
                 list.Insert(0, record);
                 SaveIndexUnsafe(list);
                 committed = true;
+
+                try
+                {
+                    // File.Delete refuses read-only files
+                    try { File.SetAttributes(fullSourcePath, FileAttributes.Normal); } catch { }
+                    File.Delete(fullSourcePath);
+                }
+                catch
+                {
+                    list.Remove(record);
+                    SaveIndexUnsafe(list);
+                    committed = false;
+                    throw;
+                }
             }
 
             report.Sha256 = sha256ToStore;
@@ -247,9 +256,9 @@ public sealed class QuarantineService
                 File.Move(tempRestorePath, actualTargetPath, overwrite: allowOverwrite);
                 tempRestorePath = string.Empty;
 
-                TryDeleteFile(record.VaultFilePath);
                 list.Remove(record);
                 SaveIndexUnsafe(list);
+                TryDeleteFile(record.VaultFilePath);
 
                 bool renamedForConflict = !allowOverwrite &&
                     !actualTargetPath.Equals(Path.GetFullPath(record.OriginalPath), StringComparison.OrdinalIgnoreCase);
@@ -340,15 +349,45 @@ public sealed class QuarantineService
 
     private List<QuarantineRecord> LoadIndexUnsafe()
     {
-        if (!File.Exists(_indexFile)) return [];
+        if (TryReadIndex(_indexFile, out var records)) return records;
+
+        // The index holds the only copy of every decryption key. Never let an unreadable index be silently
+        // replaced by an empty one: keep it for recovery and fall back to the last good backup.
+        if (File.Exists(_indexFile))
+        {
+            try { File.Copy(_indexFile, $"{_indexFile}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmss}", overwrite: true); } catch { }
+        }
+
+        return TryReadIndex(IndexBackupFile, out records) ? records : [];
+    }
+
+    private string IndexBackupFile => _indexFile + ".bak";
+
+    private static bool TryReadIndex(string path, out List<QuarantineRecord> records)
+    {
+        records = [];
+        if (!File.Exists(path)) return false;
+
+        string json;
         try
         {
-            var json = File.ReadAllText(_indexFile);
-            return JsonSerializer.Deserialize<List<QuarantineRecord>>(json) ?? [];
+            json = File.ReadAllText(path);
         }
-        catch
+        catch (FileNotFoundException)
         {
-            return [];
+            return false;
+        }
+        // Any other I/O error (e.g. a transient lock) propagates: treating it as "no records" would lose keys.
+
+        try
+        {
+            if (JsonSerializer.Deserialize<List<QuarantineRecord>>(json) is not { } parsed) return false;
+            records = parsed;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 
@@ -360,6 +399,7 @@ public sealed class QuarantineService
         try
         {
             File.WriteAllText(tmpPath, json);
+            File.Copy(tmpPath, IndexBackupFile, overwrite: true);
             File.Move(tmpPath, _indexFile, overwrite: true);
             tmpPath = string.Empty;
         }

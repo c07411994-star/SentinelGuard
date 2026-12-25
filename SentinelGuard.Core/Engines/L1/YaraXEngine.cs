@@ -30,12 +30,21 @@ public sealed class YaraXEngine
         Directory.CreateDirectory(appDataDirectory);
         _compiledRulePath = Path.Combine(appDataDirectory, "compiled_rules.yarc");
         _compiledRuleSigPath = _compiledRulePath + ".sig";
-        RefreshDiscovery(customExecutablePath);
+
+        // Only locate the binary here: probing its version and compiling rules can take seconds, and this
+        // constructor runs on the UI thread. Scans compile on demand if they get there first.
+        ExecutablePath = LocateExecutable(customExecutablePath);
+        _ = Task.Run(ProbeVersionAndCompile);
     }
 
     public void RefreshDiscovery(string? customExecutablePath = null)
     {
         ExecutablePath = LocateExecutable(customExecutablePath);
+        ProbeVersionAndCompile();
+    }
+
+    private void ProbeVersionAndCompile()
+    {
         Version = string.Empty;
 
         if (!IsAvailable) return;
@@ -215,8 +224,18 @@ public sealed class YaraXEngine
         bool lowCpuMode = true,
         CancellationToken cancellationToken = default)
     {
-        var batch = await ScanBatchAsync([filePath], lowCpuMode, cancellationToken);
-        return batch.TryGetValue(filePath, out var hits) ? hits : [];
+        var (hits, _) = await ScanFileWithStatusAsync(filePath, lowCpuMode, cancellationToken);
+        return hits;
+    }
+
+    /// <summary>As <see cref="ScanFileAsync"/>, but also says whether the engine actually finished.</summary>
+    public async Task<(List<EvidenceItem> Hits, bool Completed)> ScanFileWithStatusAsync(
+        string filePath,
+        bool lowCpuMode = true,
+        CancellationToken cancellationToken = default)
+    {
+        var (batch, completed) = await ScanBatchWithStatusAsync([filePath], lowCpuMode, cancellationToken);
+        return (batch.TryGetValue(filePath, out var hits) ? hits : [], completed);
     }
 
     /// <summary>
@@ -228,12 +247,26 @@ public sealed class YaraXEngine
         bool lowCpuMode = true,
         CancellationToken cancellationToken = default)
     {
+        var (hits, _) = await ScanBatchWithStatusAsync(filePaths, lowCpuMode, cancellationToken);
+        return hits;
+    }
+
+    /// <summary>
+    /// As <see cref="ScanBatchAsync"/>, but Completed is false when yr.exe failed: "no hits" then means
+    /// "unknown", and callers must not cache the files as clean.
+    /// </summary>
+    public async Task<(Dictionary<string, List<EvidenceItem>> Hits, bool Completed)> ScanBatchWithStatusAsync(
+        IReadOnlyList<string> filePaths,
+        bool lowCpuMode = true,
+        CancellationToken cancellationToken = default)
+    {
         var resultsByPath = new Dictionary<string, List<EvidenceItem>>(StringComparer.OrdinalIgnoreCase);
-        if (!IsAvailable || filePaths.Count == 0) return resultsByPath;
+        if (filePaths.Count == 0) return (resultsByPath, true);
+        if (!IsAvailable) return (resultsByPath, false);
 
         var compiledPath = EnsureCompiledRules();
         var ruleFiles = compiledPath is null ? GetRuleFiles() : [];
-        if (compiledPath is null && ruleFiles.Length == 0) return resultsByPath;
+        if (compiledPath is null && ruleFiles.Length == 0) return (resultsByPath, true); // no rules installed
 
         var validPaths = new List<string>(filePaths.Count);
         foreach (var fp in filePaths)
@@ -243,7 +276,9 @@ public sealed class YaraXEngine
                 validPaths.Add(fp);
             }
         }
-        if (validPaths.Count == 0) return resultsByPath;
+        if (validPaths.Count == 0) return (resultsByPath, true);
+
+        bool completed = false;
 
         string? tempListFile = null;
         Process? proc = null;
@@ -319,6 +354,7 @@ public sealed class YaraXEngine
             await proc.WaitForExitAsync(cancellationToken);
             string stdout = await stdoutTask;
             _ = await stderrTask;
+            completed = proc.ExitCode == 0;
 
             if (!string.IsNullOrWhiteSpace(stdout))
             {
@@ -332,7 +368,7 @@ public sealed class YaraXEngine
         }
         catch
         {
-            // Keep resilient
+            // Keep resilient: reported to the caller as not completed
         }
         finally
         {
@@ -343,7 +379,14 @@ public sealed class YaraXEngine
             }
         }
 
-        return resultsByPath;
+        return (resultsByPath, completed);
+    }
+
+    /// <summary>Changes whenever a rule file is added, edited or removed.</summary>
+    public string GetRuleSetStamp()
+    {
+        try { return ComputeRuleSetFingerprint(GetRuleFiles()); }
+        catch { return string.Empty; }
     }
 
     private static void ParseBatchNdjsonOutput(

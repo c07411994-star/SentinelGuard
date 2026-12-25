@@ -68,13 +68,20 @@ public sealed class ClamAvEngine
         Directory.CreateDirectory(_workDir);
         Directory.CreateDirectory(_databaseDir);
 
-        RefreshDiscovery(customClamAvDir);
+        // Version probing spawns clamscan.exe; keep it off the UI thread that runs this constructor.
+        ClamAvDirectory = LocateClamAvDirectory(customClamAvDir);
+        _ = Task.Run(ProbeVersion);
         EnsurePortableConfigs();
     }
 
     public void RefreshDiscovery(string? customClamAvDir = null)
     {
         ClamAvDirectory = LocateClamAvDirectory(customClamAvDir);
+        ProbeVersion();
+    }
+
+    private void ProbeVersion()
+    {
         Version = string.Empty;
 
         if (!IsInstalled || string.IsNullOrEmpty(ClamScanPath) || !File.Exists(ClamScanPath)) return;
@@ -119,6 +126,21 @@ public sealed class ClamAvEngine
         if (!Directory.Exists(_databaseDir)) return false;
         return Directory.GetFiles(_databaseDir, "*.cvd").Length > 0 ||
                Directory.GetFiles(_databaseDir, "*.cld").Length > 0;
+    }
+
+    /// <summary>Changes whenever freshclam installs a new signature database.</summary>
+    public string GetDatabaseStamp()
+    {
+        try
+        {
+            return string.Join(';', new DirectoryInfo(_databaseDir).EnumerateFiles("*.c?d")
+                .OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(f => $"{f.Name}|{f.Length}|{f.LastWriteTimeUtc.Ticks}"));
+        }
+        catch
+        {
+            return string.Empty;
+        }
     }
 
     public void EnsurePortableConfigs(int port = 3310)
@@ -428,13 +450,14 @@ public sealed class ClamAvEngine
         catch { }
     }
 
-    public async Task<EvidenceItem?> ScanFileViaClamdAsync(
+    /// <returns>Completed is false when clamd gave no verdict (unreachable, timed out, size limit exceeded).</returns>
+    public async Task<(EvidenceItem? Hit, bool Completed)> ScanFileViaClamdAsync(
         string filePath,
         string host = "127.0.0.1",
         int port = 3310,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return null;
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return (null, false);
 
         Interlocked.Increment(ref _activeClamdScans);
         TouchClamdActivity();
@@ -497,7 +520,7 @@ public sealed class ClamAvEngine
                 }
                 if (string.IsNullOrWhiteSpace(sig)) sig = "ClamAV.Signature";
 
-                return new EvidenceItem
+                return (new EvidenceItem
                 {
                     Layer = "L2-ClamAV",
                     Engine = "ClamAV (clamd)",
@@ -505,8 +528,10 @@ public sealed class ClamAvEngine
                     Description = $"ClamAV 官方病毒庫特徵命中: {sig}",
                     ScoreDelta = 95,
                     Details = $"透過 clamd 記憶體常駐引擎 ({host}:{port}) 串流掃描命中"
-                };
+                }, true);
             }
+
+            return (null, response.EndsWith("OK", StringComparison.OrdinalIgnoreCase));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -523,14 +548,15 @@ public sealed class ClamAvEngine
             Interlocked.Decrement(ref _activeClamdScans);
         }
 
-        return null;
+        return (null, false);
     }
 
-    public async Task<EvidenceItem?> ScanFileViaClamScanFallbackAsync(string filePath, CancellationToken cancellationToken = default)
+    /// <returns>Completed is false when clamscan gave no verdict.</returns>
+    public async Task<(EvidenceItem? Hit, bool Completed)> ScanFileViaClamScanFallbackAsync(string filePath, CancellationToken cancellationToken = default)
     {
         if (!IsInstalled || !HasVirusDatabase() || string.IsNullOrEmpty(ClamScanPath) || string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
-            return null;
+            return (null, false);
         }
 
         Process? proc = null;
@@ -573,7 +599,7 @@ public sealed class ClamAvEngine
                     sig = sig[..^"FOUND".Length].Trim();
                 }
 
-                return new EvidenceItem
+                return (new EvidenceItem
                 {
                     Layer = "L2-ClamAV",
                     Engine = "ClamAV (clamscan)",
@@ -581,8 +607,10 @@ public sealed class ClamAvEngine
                     Description = $"ClamAV 離線深度掃描命中: {sig}",
                     ScoreDelta = 95,
                     Details = "透過 clamscan 獨立執行模式比對官方病毒庫命中"
-                };
+                }, true);
             }
+
+            return (null, proc.ExitCode == 0);
         }
         catch (OperationCanceledException)
         {
@@ -595,7 +623,7 @@ public sealed class ClamAvEngine
             proc?.Dispose();
         }
 
-        return null;
+        return (null, false);
     }
 
     private static string? LocateClamAvDirectory(string? customDir)

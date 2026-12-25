@@ -45,44 +45,52 @@ public sealed class AutoUpdateService : IDisposable
                 var lastUpdateCheckUtc = DateTime.MinValue;
                 while (!ct.IsCancellationRequested)
                 {
-                    // 1. Check hourly for ClamAV DB updates
-                    if ((DateTime.UtcNow - lastUpdateCheckUtc).TotalMinutes >= 60)
+                    try
                     {
-                        lastUpdateCheckUtc = DateTime.UtcNow;
-                        if (_orchestrator.Settings.Current.AutoUpdateClamDbEnabled &&
-                            _orchestrator.ClamAv.IsInstalled &&
-                            IsUpdateDue())
+                        // 1. Check hourly for ClamAV DB updates
+                        if ((DateTime.UtcNow - lastUpdateCheckUtc).TotalMinutes >= 60)
                         {
-                            await RunUpdateNowAsync(silentMode: true, ct);
-                        }
-                        else if (_orchestrator.Settings.Current.AutoStartClamdAfterUpdate &&
-                                 _orchestrator.ClamAv.IsInstalled &&
-                                 _orchestrator.ClamAv.HasVirusDatabase())
-                        {
-                            var host = _orchestrator.Settings.Current.ClamdHost;
-                            var port = _orchestrator.Settings.Current.ClamdPort;
-                            if (!await _orchestrator.ClamAv.PingClamdAsync(host, port, ct))
+                            lastUpdateCheckUtc = DateTime.UtcNow;
+                            if (_orchestrator.Settings.Current.AutoUpdateClamDbEnabled &&
+                                _orchestrator.ClamAv.IsInstalled &&
+                                IsUpdateDue())
                             {
-                                OutputLine?.Invoke("[常駐模式] 偵測到 ClamAV 病毒庫，自動啟動 clamd 常駐引擎...");
-                                var (startOk, startMsg) = await _orchestrator.ClamAv.StartClamdAsync(port, line => OutputLine?.Invoke(line), ct);
-                                UpdateCompleted?.Invoke(startOk, startMsg);
+                                await RunUpdateNowAsync(silentMode: true, ct);
+                            }
+                            else if (_orchestrator.Settings.Current.AutoStartClamdAfterUpdate &&
+                                     _orchestrator.ClamAv.IsInstalled &&
+                                     _orchestrator.ClamAv.HasVirusDatabase())
+                            {
+                                var host = _orchestrator.Settings.Current.ClamdHost;
+                                var port = _orchestrator.Settings.Current.ClamdPort;
+                                if (!await _orchestrator.ClamAv.PingClamdAsync(host, port, ct))
+                                {
+                                    OutputLine?.Invoke("[常駐模式] 偵測到 ClamAV 病毒庫，自動啟動 clamd 常駐引擎...");
+                                    var (startOk, startMsg) = await _orchestrator.ClamAv.StartClamdAsync(port, line => OutputLine?.Invoke(line), ct);
+                                    UpdateCompleted?.Invoke(startOk, startMsg);
+                                }
                             }
                         }
-                    }
 
-                    // 2. Idle Auto-Sleep: if user is in Low-RAM mode (AutoStartClamdAfterUpdate == false),
-                    // automatically stop managed clamd after ClamdIdleSleepMinutes of inactivity to free ~1 GB RAM,
-                    // NEVER interrupting an in-progress scan!
-                    int sleepMins = _orchestrator.Settings.Current.ClamdIdleSleepMinutes;
-                    if (!_orchestrator.Settings.Current.AutoStartClamdAfterUpdate &&
-                        sleepMins > 0 &&
-                        _orchestrator.ClamAv.IsManagedClamdRunning &&
-                        !_orchestrator.ClamAv.IsClamdBusy &&
-                        (DateTime.UtcNow - _orchestrator.ClamAv.LastClamdActivityUtc).TotalMinutes >= sleepMins)
+                        // 2. Idle Auto-Sleep: if user is in Low-RAM mode (AutoStartClamdAfterUpdate == false),
+                        // automatically stop managed clamd after ClamdIdleSleepMinutes of inactivity to free ~1 GB RAM,
+                        // NEVER interrupting an in-progress scan!
+                        int sleepMins = _orchestrator.Settings.Current.ClamdIdleSleepMinutes;
+                        if (!_orchestrator.Settings.Current.AutoStartClamdAfterUpdate &&
+                            sleepMins > 0 &&
+                            _orchestrator.ClamAv.IsManagedClamdRunning &&
+                            !_orchestrator.ClamAv.IsClamdBusy &&
+                            (DateTime.UtcNow - _orchestrator.ClamAv.LastClamdActivityUtc).TotalMinutes >= sleepMins)
+                        {
+                            _orchestrator.ClamAv.StopManagedClamd();
+                            OutputLine?.Invoke($"[省記憶體休眠] clamd 已閒置超過 {sleepMins} 分鐘，自動停止並釋放約 1 GB 記憶體（下次需要時隨時喚醒）。");
+                            UpdateCompleted?.Invoke(true, "clamd 已自動休眠以釋放記憶體。");
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        _orchestrator.ClamAv.StopManagedClamd();
-                        OutputLine?.Invoke($"[省記憶體休眠] clamd 已閒置超過 {sleepMins} 分鐘，自動停止並釋放約 1 GB 記憶體（下次需要時隨時喚醒）。");
-                        UpdateCompleted?.Invoke(true, "clamd 已自動休眠以釋放記憶體。");
+                        // One failed round (e.g. a locked file) must not end virus database updates for good
+                        OutputLine?.Invoke($"[自動更新] 本輪檢查發生錯誤，稍後重試：{ex.Message}");
                     }
 
                     await Task.Delay(TimeSpan.FromSeconds(60), ct);

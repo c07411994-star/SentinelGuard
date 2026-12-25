@@ -246,7 +246,7 @@ public sealed class AppUpdateService
         }
     }
 
-    public static string BuildRelaunchArguments(bool relaunchMinimized, string? notifyUpdatedVersion = null)
+    public static string BuildRelaunchArguments(bool relaunchMinimized, string? notifyUpdatedVersion = null, string? failedVersion = null)
     {
         var parts = new List<string>(2);
         if (relaunchMinimized)
@@ -254,21 +254,39 @@ public sealed class AppUpdateService
             parts.Add("--minimized");
         }
 
-        if (!string.IsNullOrWhiteSpace(notifyUpdatedVersion))
-        {
-            var safeVer = new string(notifyUpdatedVersion
-                .Trim()
-                .TrimStart('v', 'V')
-                .Where(c => char.IsLetterOrDigit(c) || c == '.' || c == '-')
-                .Take(24)
-                .ToArray());
-            if (!string.IsNullOrEmpty(safeVer))
-            {
-                parts.Add($"--updated-to {safeVer}");
-            }
-        }
+        var updated = SanitizeVersion(notifyUpdatedVersion);
+        if (updated.Length > 0) parts.Add($"--updated-to {updated}");
+
+        var failed = SanitizeVersion(failedVersion);
+        if (failed.Length > 0) parts.Add($"--update-failed {failed}");
 
         return string.Join(" ", parts);
+    }
+
+    /// <summary>Reduces a version to characters that are inert on a command line.</summary>
+    public static string SanitizeVersion(string? version) => new((version ?? string.Empty)
+        .Trim()
+        .TrimStart('v', 'V')
+        .Where(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-')
+        .Take(24)
+        .ToArray());
+
+    /// <summary>
+    /// Without this check an install under Program Files would download, exit, fail to copy and relaunch forever.
+    /// </summary>
+    private static bool CanWriteTo(string directory)
+    {
+        try
+        {
+            using var probe = new FileStream(
+                Path.Combine(directory, $".sg_write_probe_{Guid.NewGuid():N}"),
+                FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -302,6 +320,11 @@ public sealed class AppUpdateService
         }
 
         var exeDir = Path.GetDirectoryName(currentExe)!;
+        if (!CanWriteTo(exeDir))
+        {
+            return (false, null, $"沒有安裝資料夾的寫入權限（{exeDir}），無法自動更新。請以系統管理員身分執行，或手動下載新版。");
+        }
+
         var stageDir = Path.Combine(Path.GetTempPath(), $"sg_update_stage_{Guid.NewGuid():N}");
         Directory.CreateDirectory(stageDir);
         bool isZip = release.DownloadAssetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
@@ -382,7 +405,7 @@ public sealed class AppUpdateService
 
     /// <summary>
     /// Phase 2: Launches a hidden swapper script that waits for the current process to exit,
-    /// atomically replaces the app binaries, cleans up the staging directory, and relaunches.
+    /// replaces the app binaries (rolling back on failure), cleans up the staging directory, and relaunches.
     /// </summary>
     public (bool Success, string Message) LaunchStagedUpdate(
         StagedAppUpdate staged,
@@ -401,49 +424,17 @@ public sealed class AppUpdateService
         try
         {
             var swapScriptPath = Path.Combine(Path.GetTempPath(), $"sg_apply_update_{Guid.NewGuid():N}.bat");
-            var runtimeDir = Path.Combine(staged.TargetDirectory, "runtime");
-            bool hasPortableRuntime = Directory.Exists(runtimeDir);
-            var relaunchArgs = BuildRelaunchArguments(relaunchMinimized, notifyUpdatedVersion ? staged.Version : null);
+            var backupDir = Path.Combine(staged.StageDirectory, "backup");
+            BackupFilesToBeReplaced(staged.PayloadDirectory, staged.TargetDirectory, backupDir);
+            var script = BuildSwapScript(staged, backupDir, relaunchMinimized, notifyUpdatedVersion);
 
-            string EscBat(string p) => p.Replace("%", "%%");
-
-            var sb = new StringBuilder();
-            sb.AppendLine("@echo off");
-            sb.AppendLine("chcp 65001 >nul");
-            sb.AppendLine("set /a retries=0");
-            sb.AppendLine("timeout /t 2 /nobreak >nul");
-            sb.AppendLine(":retry");
-            sb.AppendLine($"xcopy /e /y /q /i \"{EscBat(staged.PayloadDirectory)}\\*\" \"{EscBat(staged.TargetDirectory)}\\\" >nul 2>&1");
-            sb.AppendLine("if errorlevel 1 (");
-            sb.AppendLine("  set /a retries+=1");
-            sb.AppendLine("  if %retries% GEQ 20 goto cleanup");
-            sb.AppendLine("  timeout /t 1 /nobreak >nul");
-            sb.AppendLine("  goto retry");
-            sb.AppendLine(")");
-            sb.AppendLine(":cleanup");
-            sb.AppendLine($"rmdir /s /q \"{EscBat(staged.StageDirectory)}\" >nul 2>&1");
-            if (hasPortableRuntime)
-            {
-                sb.AppendLine($"set \"DOTNET_ROOT={EscBat(runtimeDir)}\"");
-                sb.AppendLine("set \"DOTNET_MULTILEVEL_LOOKUP=0\"");
-            }
-
-            if (string.IsNullOrEmpty(relaunchArgs))
-            {
-                sb.AppendLine($"start \"\" \"{EscBat(staged.TargetExecutablePath)}\"");
-            }
-            else
-            {
-                sb.AppendLine($"start \"\" \"{EscBat(staged.TargetExecutablePath)}\" {relaunchArgs}");
-            }
-            sb.AppendLine("del \"%~f0\"");
-
-            File.WriteAllText(swapScriptPath, sb.ToString(), new UTF8Encoding(false));
+            File.WriteAllText(swapScriptPath, script, new UTF8Encoding(false));
 
             Process.Start(new ProcessStartInfo
             {
-                FileName = "cmd.exe",
-                Arguments = $"/c \"{swapScriptPath}\"",
+                FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                // Doubled quotes: cmd strips the outer pair, so a user name containing & or () stays quoted
+                Arguments = $"/c \"\"{swapScriptPath}\"\"",
                 UseShellExecute = true,
                 WindowStyle = ProcessWindowStyle.Hidden
             });
@@ -454,6 +445,72 @@ public sealed class AppUpdateService
         {
             return (false, $"套用更新失敗：{ex.Message}");
         }
+    }
+
+    private static void BackupFilesToBeReplaced(string payloadDir, string targetDir, string backupDir)
+    {
+        Directory.CreateDirectory(backupDir);
+        foreach (var file in Directory.EnumerateFiles(payloadDir, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(payloadDir, file);
+            var existing = Path.Combine(targetDir, relative);
+            if (!File.Exists(existing)) continue;
+            var backup = Path.Combine(backupDir, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+            File.Copy(existing, backup, overwrite: true);
+        }
+    }
+
+    /// <summary>
+    /// Builds the batch script that swaps the binaries once this process has exited. If the copy keeps failing it
+    /// puts the previous files back, and relaunches with --update-failed instead of claiming success.
+    /// </summary>
+    public static string BuildSwapScript(
+        StagedAppUpdate staged,
+        string backupDirectory,
+        bool relaunchMinimized,
+        bool notifyUpdatedVersion,
+        int maxAttempts = 20)
+    {
+        static string Esc(string p) => p.Replace("%", "%%");
+
+        const string xcopy = "\"%SystemRoot%\\System32\\xcopy.exe\" /e /y /r /q /i";
+        const string sleep = "\"%SystemRoot%\\System32\\ping.exe\" -n 2 127.0.0.1 >nul";
+        var target = Esc(Path.TrimEndingDirectorySeparator(staged.TargetDirectory));
+        var runtimeDir = Path.Combine(staged.TargetDirectory, "runtime");
+
+        var lines = new List<string>
+        {
+            "@echo off",
+            "chcp 65001 >nul",
+            "set /a attempts=0",
+            sleep,
+            ":retry",
+            $"{xcopy} \"{Esc(staged.PayloadDirectory)}\\*\" \"{target}\\\" >nul 2>&1",
+            "if not errorlevel 1 goto success",
+            "set /a attempts+=1",
+            $"if %attempts% GEQ {maxAttempts} goto failed",
+            sleep,
+            "goto retry",
+            ":failed",
+            $"{xcopy} \"{Esc(backupDirectory)}\\*\" \"{target}\\\" >nul 2>&1",
+            $"set \"RELAUNCH_ARGS={BuildRelaunchArguments(relaunchMinimized, failedVersion: staged.Version)}\"",
+            "goto relaunch",
+            ":success",
+            $"set \"RELAUNCH_ARGS={BuildRelaunchArguments(relaunchMinimized, notifyUpdatedVersion ? staged.Version : null)}\"",
+            ":relaunch",
+            $"rmdir /s /q \"{Esc(staged.StageDirectory)}\" >nul 2>&1"
+        };
+
+        if (Directory.Exists(runtimeDir))
+        {
+            lines.Add($"set \"DOTNET_ROOT={Esc(runtimeDir)}\"");
+            lines.Add("set \"DOTNET_MULTILEVEL_LOOKUP=0\"");
+        }
+
+        lines.Add($"start \"\" \"{Esc(staged.TargetExecutablePath)}\" %RELAUNCH_ARGS%");
+        lines.Add("del \"%~f0\"");
+        return string.Join("\r\n", lines) + "\r\n";
     }
 
     public static void CleanupStagedUpdate(StagedAppUpdate? staged)

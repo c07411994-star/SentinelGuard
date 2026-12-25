@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="..\rules\yara\sentinel_core.yar" LogicalName="SentinelGuard.Core.DefaultRules.sentinel_core.yar" />
+    <EmbeddedResource Include="..\rules\yara\sentinel_personal_threats.yar" LogicalName="SentinelGuard.Core.DefaultRules.sentinel_personal_threats.yar" />
     <EmbeddedResource Include="..\rules\sigma\windows_behavior_rules.json" LogicalName="SentinelGuard.Core.DefaultRules.windows_behavior_rules.json" />
     <EmbeddedResource Include="..\rules\network\malicious_ips.txt" LogicalName="SentinelGuard.Core.DefaultRules.malicious_ips.txt" />
   </ItemGroup>
