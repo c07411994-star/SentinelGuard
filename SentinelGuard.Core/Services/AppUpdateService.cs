@@ -465,6 +465,7 @@ public sealed class AppUpdateService
     /// Builds the batch script that swaps the binaries once this process has exited. If the copy keeps failing it
     /// removes the files only the new version has, puts the previous files back, and relaunches with --update-failed
     /// instead of claiming success. Call it before the copy: the new files are those not yet in the target.
+    /// The removal and restore repeat while a new file is still there, at most maxAttempts times.
     /// </summary>
     public static string BuildSwapScript(
         StagedAppUpdate staged,
@@ -481,10 +482,12 @@ public sealed class AppUpdateService
         var runtimeDir = Path.Combine(staged.TargetDirectory, "runtime");
 
         // A leftover new file (e.g. hostfxr.dll) can stop the restored version from starting
-        var removeAddedFiles = Directory.EnumerateFiles(staged.PayloadDirectory, "*", SearchOption.AllDirectories)
+        // A path that is a folder in the target is skipped: del on a folder deletes the files in it
+        var addedFiles = Directory.EnumerateFiles(staged.PayloadDirectory, "*", SearchOption.AllDirectories)
             .Select(file => Path.Combine(staged.TargetDirectory, Path.GetRelativePath(staged.PayloadDirectory, file)))
-            .Where(destination => !File.Exists(destination))
-            .Select(destination => $"del /f /q \"{Esc(destination)}\" >nul 2>&1");
+            .Where(destination => !File.Exists(destination) && !Directory.Exists(destination))
+            .Select(Esc)
+            .ToList();
 
         List<string> lines =
         [
@@ -500,8 +503,19 @@ public sealed class AppUpdateService
             sleep,
             "goto retry",
             ":failed",
-            .. removeAddedFiles,
-            $"{xcopy} \"{Esc(backupDirectory)}\\*\" \"{target}\\\" >nul 2>&1",
+            "set /a attempts=0",
+            ":rollback",
+            .. addedFiles.Select(file => $"del /f /q \"{file}\" >nul 2>&1"),
+            // /c: one file that is still locked must not leave the ones after it at the new version
+            $"{xcopy} /c \"{Esc(backupDirectory)}\\*\" \"{target}\\\" >nul 2>&1",
+            "set \"leftover=\"",
+            .. addedFiles.Select(file => $"if exist \"{file}\" set \"leftover=1\""),
+            "if not defined leftover goto report",
+            "set /a attempts+=1",
+            $"if %attempts% GEQ {maxAttempts} goto report",
+            sleep,
+            "goto rollback",
+            ":report",
             $"set \"RELAUNCH_ARGS={BuildRelaunchArguments(relaunchMinimized, failedVersion: staged.Version)}\"",
             "goto relaunch",
             ":success",
