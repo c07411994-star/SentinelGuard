@@ -31,18 +31,27 @@ jobs:
       - name: Publish Clean SentinelGuard App Bundle
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          $ver = if ($tag -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "1.0.4" }
-          dotnet publish SentinelGuard.UI\SentinelGuard.UI.csproj `
-            -c Release -r win-x64 --self-contained false `
-            -p:PublishSingleFile=false -p:DebugType=none `
-            -p:_RequiresILLinkPack=false -p:Version=$ver `
-            -o release_stage
-          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
+          # Without a version tag the version from the csproj applies
+          $version = @{}
+          if ($env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)') { $version.Version = $Matches[1] }
+          ./Publish-App.ps1 -OutputDir release_stage @version
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
-          Compress-Archive -Path "release_stage\SentinelGuard.exe","release_stage\SentinelGuard.dll","release_stage\SentinelGuard.Core.dll","release_stage\SentinelGuard.deps.json","release_stage\SentinelGuard.runtimeconfig.json","release_stage\rules" -DestinationPath "release_out\SentinelGuard-app.zip" -Force
+          Compress-Archive -Path release_stage\* -DestinationPath release_out\SentinelGuard-app.zip -Force
           $hash = (Get-FileHash "release_out\SentinelGuard-app.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -Path "release_out\SentinelGuard-app.zip.sha256" -Value "$hash  SentinelGuard-app.zip" -Encoding ASCII
+
+      # Clients install this archive automatically: stop a malformed one before it is uploaded
+      - name: Check the archive
+        shell: pwsh
+        run: |
+          $zip = Get-Item release_out\SentinelGuard-app.zip
+          $sizeMb = $zip.Length / 1MB
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+          try { $names = $archive.Entries.FullName } finally { $archive.Dispose() }
+          "{0}: {1:N1} MB, {2} entries" -f $zip.Name, $sizeMb, $names.Count
+          if ($sizeMb -lt 50 -or $sizeMb -gt 90) { throw 'The archive size is outside 50 to 90 MB' }
+          if ($names -notcontains 'SentinelGuard.exe') { throw 'SentinelGuard.exe is not at the root of the archive' }
+          "SentinelGuard.exe is at the root of the archive"
 
       - name: Upload GitHub Release Assets
         uses: softprops/action-gh-release@v2

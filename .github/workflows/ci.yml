@@ -82,3 +82,22 @@ jobs:
           if (-not $secondExited) { throw 'A second instance kept running' }
           "Window '$($first.MainWindowTitle)' is up; the second instance handed over and exited."
           $first.Kill()
+
+      # Windows PowerShell 5.1, because Build-Portable.ps1 runs there; release.yml covers pwsh
+      - name: Publish the app as it ships
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $publish = "$env:GITHUB_WORKSPACE\Publish-App.ps1"
+          New-Item -ItemType Directory not-ours | Out-Null
+          Set-Content not-ours\keep.txt 'keep'
+          $refused = $false
+          try { & $publish -OutputDir not-ours } catch { $refused = $true; "Refused as expected: $_" }
+          if (-not $refused -or -not (Test-Path not-ours\keep.txt)) { throw 'Publish-App.ps1 must leave a folder it did not create alone' }
+          & $publish -OutputDir app
+          # A second run must accept and replace its own output
+          & $publish -OutputDir app
+
+      - name: Upgrade from v1.0.4
+        shell: pwsh
+        run: .github/scripts/Test-Upgrade.ps1 -PublishDir "$env:RUNNER_TEMP\app"
