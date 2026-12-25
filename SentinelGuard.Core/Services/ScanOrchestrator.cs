@@ -268,7 +268,7 @@ public sealed class ScanOrchestrator : IDisposable
             long mtimeTicks = fi.LastWriteTimeUtc.Ticks;
             string engineStamp = GetEngineStamp();
             string clamDbStamp = string.Empty; // set only once ClamAV has actually given a verdict
-            if (!forceDeepScan && Settings.Current.EnableHashCache &&
+            if (!forceDeepScan && Settings.Current.EnableHashCache && pendingYaraHits is not { Count: > 0 } &&
                 Cache.TryGetCachedCleanReport(filePath, fi.Length, mtimeTicks, out var cached, engineStamp,
                     GetRequiredClamDbStamp(clamdAvailableHint ?? ClamAv.IsManagedClamdRunning)) &&
                 cached is not null)
