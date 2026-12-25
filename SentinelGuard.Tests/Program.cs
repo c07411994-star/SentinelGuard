@@ -866,6 +866,8 @@ try
             File.WriteAllText(Path.Combine(payload, f), "new");
         }
         File.WriteAllText(Path.Combine(payload, "rules", "r.yar"), "new");
+        // Only the new version has this one; xcopy copies it before it reaches the locked z.txt
+        File.WriteAllText(Path.Combine(payload, "b_new.dll"), "new");
         // The relaunched "app" is a copy of this test executable, which records its arguments
         foreach (var f in Directory.GetFiles(AppContext.BaseDirectory)) File.Copy(f, Path.Combine(target, Path.GetFileName(f)));
         var launcher = Path.Combine(target, "SentinelGuard.Tests.exe");
@@ -893,11 +895,13 @@ try
     var swapResults = await Task.WhenAll(RunSwapAsync("swap_ok", false), RunSwapAsync("swap_locked", true));
     string ReadIn(int i, string f) => File.Exists(Path.Combine(swapResults[i].Target, f)) ? File.ReadAllText(Path.Combine(swapResults[i].Target, f)).Trim() : "(missing)";
     AssertCheck(swapResults[0].Finished && ReadIn(0, "a.txt") == "new" && ReadIn(0, "z.txt") == "new" &&
-                File.Exists(Path.Combine(swapResults[0].Target, "rules", "r.yar")) && ReadIn(0, "args.txt") == "--minimized --updated-to 9.9.9",
+                File.Exists(Path.Combine(swapResults[0].Target, "rules", "r.yar")) && ReadIn(0, "b_new.dll") == "new" &&
+                ReadIn(0, "args.txt") == "--minimized --updated-to 9.9.9",
         "回歸 #30a: 更新腳本實際替換檔案並重新啟動", $"a={ReadIn(0, "a.txt")}, args={ReadIn(0, "args.txt")}");
     AssertCheck(swapResults[1].Finished && ReadIn(1, "a.txt") == "old" && ReadIn(1, "z.txt") == "old" &&
+                ReadIn(1, "b_new.dll") == "(missing)" && !File.Exists(Path.Combine(swapResults[1].Target, "rules", "r.yar")) &&
                 ReadIn(1, "args.txt") == "--minimized --update-failed 9.9.9",
-        "回歸 #30b: 更新失敗時還原舊版並如實回報", $"a={ReadIn(1, "a.txt")}, args={ReadIn(1, "args.txt")}");
+        "回歸 #30b: 更新失敗時還原舊版並如實回報", $"a={ReadIn(1, "a.txt")}, b_new={ReadIn(1, "b_new.dll")}, args={ReadIn(1, "args.txt")}");
 
     // 31. Every shipped rule file is embedded, so an install without a rules folder still has the full set
     var shipped = Directory.GetFiles(rulesDir, "*", SearchOption.AllDirectories).Select(Path.GetFileName).ToList();
