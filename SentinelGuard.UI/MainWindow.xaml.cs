@@ -131,6 +131,7 @@ public partial class MainWindow : Window
         App.OnShowWindowRequested(() => Dispatch(RestoreFromTray));
 
         Loaded += MainWindow_Loaded;
+        App.MainWindowReady = true;
     }
 
     private void OnTrayShowWindowRequested() => Dispatch(RestoreFromTray);

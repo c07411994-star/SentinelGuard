@@ -16,6 +16,9 @@ public partial class App : Application
     public static bool StartMinimizedToTray { get; private set; }
     public static string? UpdatedToVersion { get; private set; }
 
+    /// <summary>Set once the main window has been constructed.</summary>
+    public static bool MainWindowReady { get; set; }
+
     /// <summary>Version whose update was just rolled back; it must not be retried silently in this session.</summary>
     public static string? FailedUpdateVersion { get; private set; }
 
@@ -31,7 +34,9 @@ public partial class App : Application
         DispatcherUnhandledException += (_, args) =>
         {
             LogError(args.Exception);
-            args.Handled = true;
+            // Without a main window there is nothing to keep alive: swallowing the error would leave an invisible
+            // process that holds the single-instance lock and blocks every later launch
+            args.Handled = MainWindowReady;
         };
         AppDomain.CurrentDomain.UnhandledException += (_, args) => LogError(args.ExceptionObject as Exception);
         TaskScheduler.UnobservedTaskException += (_, args) =>

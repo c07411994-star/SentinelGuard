@@ -64,3 +64,21 @@ jobs:
 
       - name: End-to-end & regression tests
         run: dotnet run --project SentinelGuard.Tests -c Release --no-build
+
+      - name: UI smoke test (starts, stays up, single instance)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem SentinelGuard.UI\bin\Release -Recurse -Filter SentinelGuard.exe | Select-Object -First 1 -ExpandProperty FullName
+          $log = "$env:LOCALAPPDATA\SentinelGuard\error.log"
+          $first = Start-Process $exe -PassThru
+          for ($i = 0; $i -lt 60 -and -not $first.HasExited -and $first.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 500; $first.Refresh() }
+          Start-Sleep -Seconds 8
+          $second = Start-Process $exe -PassThru
+          $secondExited = $second.WaitForExit(15000)
+          $first.Refresh()
+          if (Test-Path $log) { Get-Content $log; throw 'The UI logged an unexpected error' }
+          if ($first.HasExited) { throw "The UI exited with code $($first.ExitCode)" }
+          if ($first.MainWindowHandle -eq 0) { throw 'The main window never appeared' }
+          if (-not $secondExited) { throw 'A second instance kept running' }
+          "Window '$($first.MainWindowTitle)' is up; the second instance handed over and exited."
+          $first.Kill()
