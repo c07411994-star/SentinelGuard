@@ -807,12 +807,8 @@ public partial class MainWindow : Window
 
             int threatCount = reports.Count(r => r.ThreatLevel >= ThreatLevel.Medium);
             int cacheCount = reports.Count(r => r.FromCache);
-            int notScanned = reports.Count(r => r.NotScanned);
-            string notScannedText = notScanned > 0 ? $"另有 {notScanned} 個檔案過大或無法讀取，未掃描。" : "";
             ScanProgressBar.Value = 100;
-            ScanStatusText.Text = threatCount > 0
-                ? $"掃描完成：發現 {threatCount} 個可疑項目，點選列表檢視詳細證據。{notScannedText}"
-                : $"掃描完成：共檢查 {reports.Count - notScanned} 個檔案，未發現威脅。{notScannedText}";
+            ScanStatusText.Text = FileScanReport.DescribeTotals(reports);
             ScanStatsText.Text = $"共 {reports.Count} 檔 · 快取 {cacheCount} · 可疑 {threatCount}";
             LogActivity($"{title}完成（{reports.Count} 檔，可疑 {threatCount} 檔）。");
 

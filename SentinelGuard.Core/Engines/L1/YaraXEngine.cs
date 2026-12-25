@@ -21,6 +21,12 @@ public sealed class YaraXEngine
     public string RulesDirectory { get; }
     public string? ExecutablePath { get; private set; }
     public string Version { get; private set; } = string.Empty;
+    /// <summary>Fixed time budget of every yr.exe run instead of the one computed from its files.</summary>
+    public TimeSpan? RunTimeout { get; set; }
+
+    /// <summary>How long a run may outlive its budget before it is killed.</summary>
+    public TimeSpan KillGrace { get; set; } = TimeSpan.FromSeconds(30);
+
     public bool IsAvailable => !string.IsNullOrEmpty(ExecutablePath) && File.Exists(ExecutablePath);
 
     public YaraXEngine(string rulesDirectory, string appDataDirectory, string? customExecutablePath = null)
@@ -234,8 +240,8 @@ public sealed class YaraXEngine
         bool lowCpuMode = true,
         CancellationToken cancellationToken = default)
     {
-        var (batch, completed) = await ScanBatchWithStatusAsync([filePath], lowCpuMode, cancellationToken);
-        return (batch.TryGetValue(filePath, out var hits) ? hits : [], completed);
+        var (batch, incomplete) = await ScanBatchWithStatusAsync([filePath], lowCpuMode, cancellationToken);
+        return (batch.TryGetValue(filePath, out var hits) ? hits : [], incomplete.Count == 0);
     }
 
     /// <summary>
@@ -252,21 +258,22 @@ public sealed class YaraXEngine
     }
 
     /// <summary>
-    /// As <see cref="ScanBatchAsync"/>, but Completed is false when yr.exe failed: "no hits" then means
-    /// "unknown", and callers must not cache the files as clean.
+    /// As <see cref="ScanBatchAsync"/>, but also names the files that were not completely scanned: for those,
+    /// "no hits" means "unknown", and callers must not cache them as clean.
     /// </summary>
-    public async Task<(Dictionary<string, List<EvidenceItem>> Hits, bool Completed)> ScanBatchWithStatusAsync(
+    public async Task<(Dictionary<string, List<EvidenceItem>> Hits, HashSet<string> Incomplete)> ScanBatchWithStatusAsync(
         IReadOnlyList<string> filePaths,
         bool lowCpuMode = true,
         CancellationToken cancellationToken = default)
     {
         var resultsByPath = new Dictionary<string, List<EvidenceItem>>(StringComparer.OrdinalIgnoreCase);
-        if (filePaths.Count == 0) return (resultsByPath, true);
-        if (!IsAvailable) return (resultsByPath, false);
+        var allFiles = new HashSet<string>(filePaths, StringComparer.OrdinalIgnoreCase);
+        if (filePaths.Count == 0) return (resultsByPath, []);
+        if (!IsAvailable) return (resultsByPath, allFiles);
 
         var compiledPath = EnsureCompiledRules();
         var ruleFiles = compiledPath is null ? GetRuleFiles() : [];
-        if (compiledPath is null && ruleFiles.Length == 0) return (resultsByPath, true); // no rules installed
+        if (compiledPath is null && ruleFiles.Length == 0) return (resultsByPath, []); // no rules installed
 
         var validPaths = new List<string>(filePaths.Count);
         foreach (var fp in filePaths)
@@ -276,7 +283,7 @@ public sealed class YaraXEngine
                 validPaths.Add(fp);
             }
         }
-        if (validPaths.Count == 0) return (resultsByPath, true);
+        if (validPaths.Count == 0) return (resultsByPath, []);
 
         bool completed = false;
 
@@ -305,7 +312,7 @@ public sealed class YaraXEngine
             proc.StartInfo.ArgumentList.Add("--skip-larger");
             proc.StartInfo.ArgumentList.Add("31457280");
             proc.StartInfo.ArgumentList.Add("--timeout");
-            proc.StartInfo.ArgumentList.Add(validPaths.Count == 1 ? "10" : "15");
+            proc.StartInfo.ArgumentList.Add(RunTimeout is { } t ? ((int)t.TotalSeconds).ToString() : validPaths.Count == 1 ? "10" : "15");
             proc.StartInfo.ArgumentList.Add("--threads");
             proc.StartInfo.ArgumentList.Add(lowCpuMode ? "2" : Math.Clamp(Environment.ProcessorCount / 2, 2, 4).ToString());
 
@@ -379,7 +386,7 @@ public sealed class YaraXEngine
             }
         }
 
-        return (resultsByPath, completed);
+        return (resultsByPath, completed ? [] : allFiles);
     }
 
     /// <summary>Changes whenever a rule file is added, edited or removed.</summary>

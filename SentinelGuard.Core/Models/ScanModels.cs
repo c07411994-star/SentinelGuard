@@ -67,6 +67,17 @@ public sealed class FileScanReport
         ThreatLevel.Low => "低度提醒",
         _ => NotScanned ? "未掃描" : "安全"
     };
+
+    /// <summary>The closing line of a scan. It must never sound safer than its reports are.</summary>
+    public static string DescribeTotals(IReadOnlyCollection<FileScanReport> reports)
+    {
+        int threats = reports.Count(r => r.ThreatLevel >= ThreatLevel.Medium);
+        int notScanned = reports.Count(r => r.NotScanned);
+        string notScannedText = notScanned > 0 ? $"另有 {notScanned} 個檔案過大或無法讀取，未掃描。" : "";
+        return threats > 0
+            ? $"掃描完成：發現 {threats} 個可疑項目，點選列表檢視詳細證據。{notScannedText}"
+            : $"掃描完成：共檢查 {reports.Count - notScanned} 個檔案，未發現威脅。{notScannedText}";
+    }
 }
 
 public sealed class ScanProgressInfo
