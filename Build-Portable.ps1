@@ -91,7 +91,7 @@ if (Test-Path $localDb) {
 # Bundled private .NET 9 Desktop Runtime (so it runs on PCs without .NET 9 installed!)
 Write-Host "=== 6. 封裝私有 .NET 9 桌面執行環境 (免裝 .NET 即可啟動) ==="
 $dotnetRoot = "C:\Program Files\dotnet"
-$netVer = (Get-ChildItem "$dotnetRoot\shared\Microsoft.WindowsDesktop.App" -Directory | Where-Object { $_.Name -like "9.*" } | Sort-Object Name -Descending | Select-Object -First 1).Name
+$netVer = (Get-ChildItem "$dotnetRoot\shared\Microsoft.WindowsDesktop.App" -Directory | Where-Object { $_.Name -match "^9\.\d+\.\d+$" } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).Name
 if ($netVer) {
     Copy-Item "$dotnetRoot\dotnet.exe" (Join-Path $OutputRoot "runtime\dotnet.exe") -Force
     Copy-Item "$dotnetRoot\host\fxr\$netVer" (Join-Path $OutputRoot "runtime\host\fxr\$netVer") -Recurse -Force

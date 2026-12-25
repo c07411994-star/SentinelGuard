@@ -26,3 +26,4 @@ portable.flag
 # Packaged outputs
 SentinelGuard-Portable/
 *.zip
+engines/

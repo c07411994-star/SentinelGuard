@@ -10,7 +10,14 @@ permissions:
   contents: write
 
 jobs:
+  # Never publish a build the regression suite has not passed: clients install releases automatically.
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build-windows:
+    needs: test
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -31,8 +38,9 @@ jobs:
             -p:PublishSingleFile=false -p:DebugType=none `
             -p:_RequiresILLinkPack=false -p:Version=$ver `
             -o release_stage
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
-          Compress-Archive -Path "release_stage\SentinelGuard.exe","release_stage\SentinelGuard.dll","release_stage\SentinelGuard.Core.dll","release_stage\SentinelGuard.deps.json","release_stage\SentinelGuard.runtimeconfig.json" -DestinationPath "release_out\SentinelGuard-app.zip" -Force
+          Compress-Archive -Path "release_stage\SentinelGuard.exe","release_stage\SentinelGuard.dll","release_stage\SentinelGuard.Core.dll","release_stage\SentinelGuard.deps.json","release_stage\SentinelGuard.runtimeconfig.json","release_stage\rules" -DestinationPath "release_out\SentinelGuard-app.zip" -Force
           $hash = (Get-FileHash "release_out\SentinelGuard-app.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -Path "release_out\SentinelGuard-app.zip.sha256" -Value "$hash  SentinelGuard-app.zip" -Encoding ASCII
 
