@@ -398,10 +398,17 @@ public sealed class QuarantineService
         var tmpPath = $"{_indexFile}.{Guid.NewGuid():N}.tmp";
         try
         {
-            File.WriteAllText(tmpPath, json);
-            File.Copy(tmpPath, IndexBackupFile, overwrite: true);
+            // Flush through the OS cache: after a power loss a renamed but unwritten index would be all zeroes
+            using (var stream = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(System.Text.Encoding.UTF8.GetBytes(json));
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(tmpPath, _indexFile, overwrite: true);
             tmpPath = string.Empty;
+
+            // Only after the index is committed, so the backup never holds a record whose quarantine failed
+            try { File.Copy(_indexFile, IndexBackupFile, overwrite: true); } catch { }
         }
         finally
         {

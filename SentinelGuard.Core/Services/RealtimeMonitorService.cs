@@ -233,7 +233,8 @@ public sealed class RealtimeMonitorService : IDisposable
             }
             catch (OperationCanceledException)
             {
-                // Clean shutdown
+                // Clean shutdown. A leftover entry would suppress scans of this file after a restart.
+                _pending.TryRemove(filePath, out _);
             }
             catch (Exception ex)
             {
@@ -243,7 +244,7 @@ public sealed class RealtimeMonitorService : IDisposable
             {
                 if (slotTaken) _scanSlots.Release();
             }
-        }, ct);
+        }, CancellationToken.None);
     }
 
     public void Dispose()
