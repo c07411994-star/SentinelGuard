@@ -212,8 +212,10 @@ public sealed class RealtimeMonitorService : IDisposable
                 if (!string.IsNullOrEmpty(report.ErrorMessage) && !ct.IsCancellationRequested && File.Exists(filePath))
                 {
                     await Task.Delay(1200, ct);
-                    if (ct.IsCancellationRequested || !File.Exists(filePath)) return;
-                    report = await _orchestrator.ScanFileAsync(filePath, forceDeepScan: false, cancellationToken: ct);
+                    if (ct.IsCancellationRequested || (report.Evidences.Count == 0 && !File.Exists(filePath))) return;
+                    var retry = await _orchestrator.ScanFileAsync(filePath, forceDeepScan: false, cancellationToken: ct);
+                    // Never trade a detection for a file that is gone or still locked
+                    if (retry.Evidences.Count > 0 || report.Evidences.Count == 0) report = retry;
                 }
 
                 if (ct.IsCancellationRequested) return;

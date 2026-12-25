@@ -47,6 +47,12 @@ public sealed class FileScanReport
     /// <summary>True when the file was not actually inspected and must not be presented as safe.</summary>
     public bool NotScanned => Evidences.Count == 0 && (SkipReason.Length > 0 || ErrorMessage.Length > 0);
 
+    /// <summary>True when nothing was found, but something kept the scan from being complete.</summary>
+    public bool Inconclusive => ThreatLevel == ThreatLevel.Clean && !NotScanned && (IsIncomplete || ErrorMessage.Length > 0);
+
+    /// <summary>Colour of the result badge: a file that was not fully scanned must not look as safe as one that was.</summary>
+    public ThreatLevel BadgeLevel => ThreatLevel == ThreatLevel.Clean && (NotScanned || Inconclusive) ? ThreatLevel.Medium : ThreatLevel;
+
     public string Summary
     {
         get
@@ -65,7 +71,7 @@ public sealed class FileScanReport
         ThreatLevel.High => "高風險",
         ThreatLevel.Medium => "中度可疑",
         ThreatLevel.Low => "低度提醒",
-        _ => NotScanned ? "未掃描" : "安全"
+        _ => NotScanned ? "未掃描" : Inconclusive ? "未完成" : "安全"
     };
 
     /// <summary>The closing line of a scan. It must never sound safer than its reports are.</summary>
@@ -73,10 +79,15 @@ public sealed class FileScanReport
     {
         int threats = reports.Count(r => r.ThreatLevel >= ThreatLevel.Medium);
         int notScanned = reports.Count(r => r.NotScanned);
-        string notScannedText = notScanned > 0 ? $"另有 {notScanned} 個檔案過大或無法讀取，未掃描。" : "";
-        return threats > 0
-            ? $"掃描完成：發現 {threats} 個可疑項目，點選列表檢視詳細證據。{notScannedText}"
-            : $"掃描完成：共檢查 {reports.Count - notScanned} 個檔案，未發現威脅。{notScannedText}";
+        int unfinished = reports.Count(r => r.ThreatLevel < ThreatLevel.Medium && !r.NotScanned && (r.IsIncomplete || r.ErrorMessage.Length > 0));
+        string rest = (unfinished > 0 ? $"另有 {unfinished} 個檔案未能完整檢查，無法確認是否安全。" : "") +
+            (notScanned > 0 ? $"另有 {notScanned} 個檔案過大或無法讀取，未掃描。" : "");
+        if (threats > 0) return $"掃描完成：發現 {threats} 個可疑項目，點選列表檢視詳細證據。{rest}";
+
+        int completed = reports.Count - notScanned - unfinished;
+        return completed == 0 && rest.Length > 0
+            ? $"掃描結束，沒有檔案完成檢查。{rest}"
+            : $"掃描完成：共檢查 {completed} 個檔案，未發現威脅。{rest}";
     }
 }
 

@@ -142,13 +142,20 @@ public sealed class ScanOrchestrator : IDisposable
             SysmonInstalled = sysmonInstalled,
             SysmonRunning = sysmonRunning,
             SigmaRuleCount = Sigma.Rules.Count,
-            QuarantineCount = Quarantine.GetAllRecords().Count,
+            QuarantineCount = CountQuarantined(),
             RealtimeMonitorActive = RealtimeMonitor.IsRunning,
             BehaviorMonitorActive = BehaviorMonitor.IsRunning,
             NetworkMonitorActive = NetworkMonitor.IsRunning,
             ActiveOutboundConnections = NetworkMonitor.LatestConnections.Count,
             MaliciousIpCount = NetworkMonitor.MaliciousIpCount
         };
+    }
+
+    // A locked index must not hide the state of every other engine
+    private int CountQuarantined()
+    {
+        try { return Quarantine.GetAllRecords().Count; }
+        catch { return 0; }
     }
 
     public bool IsExcluded(string path)
@@ -228,6 +235,8 @@ public sealed class ScanOrchestrator : IDisposable
     {
         var sw = Stopwatch.StartNew();
         var report = new FileScanReport { FilePath = filePath, IsIncomplete = yaraBatchIncomplete };
+        // Batch hits not yet in the report. They must survive a file that has been removed or locked since.
+        var pendingYaraHits = precomputedYaraHits;
 
         try
         {
@@ -239,6 +248,7 @@ public sealed class ScanOrchestrator : IDisposable
 
             if (IsExcluded(filePath) && !forceDeepScan)
             {
+                pendingYaraHits = null;
                 report.ScanDurationMs = sw.ElapsedMilliseconds;
                 return report;
             }
@@ -301,6 +311,7 @@ public sealed class ScanOrchestrator : IDisposable
             }
 
             bool fastTrustedSkip = !forceDeepScan && Settings.Current.TrustValidSignedBinaries && report.IsSignatureValid;
+            if (fastTrustedSkip) pendingYaraHits = null;
 
             // === L1: Native PE / Script Heuristic & EICAR ===
             if (Settings.Current.EnablePeHeuristics)
@@ -316,10 +327,11 @@ public sealed class ScanOrchestrator : IDisposable
                 if (precomputedYaraHits is not null)
                 {
                     report.Evidences.AddRange(precomputedYaraHits);
+                    pendingYaraHits = null;
                 }
                 else if (!skipIndividualYara)
                 {
-                    var (yaraHits, completed) = await YaraX.ScanFileWithStatusAsync(filePath, Settings.Current.LowCpuModeEnabled, cancellationToken);
+                    var (yaraHits, completed) = await YaraX.ScanFileWithStatusAsync(filePath, Settings.Current.LowCpuModeEnabled, cancellationToken, maxBytes);
                     report.Evidences.AddRange(yaraHits);
                     report.IsIncomplete |= !completed;
                 }
@@ -378,11 +390,7 @@ public sealed class ScanOrchestrator : IDisposable
                 }
             }
 
-            // Aggregate transparent risk score (0–100)
-            int totalScore = Math.Clamp(report.Evidences.Sum(e => e.ScoreDelta), 0, 100);
-            report.RiskScore = totalScore;
-            report.ThreatLevel = ClassifyScore(totalScore);
-
+            ApplyRiskScore(report);
             if (report.ThreatLevel == ThreatLevel.Clean && Settings.Current.EnableHashCache)
             {
                 Cache.UpsertCleanReport(report, mtimeTicks, engineStamp, clamDbStamp);
@@ -395,9 +403,13 @@ public sealed class ScanOrchestrator : IDisposable
         catch (Exception ex)
         {
             report.ErrorMessage = ex.Message;
+            report.IsIncomplete = true;
         }
         finally
         {
+            // Also after an error or an early return: evidence without a score would read as safe
+            if (pendingYaraHits is not null) report.Evidences.AddRange(pendingYaraHits);
+            ApplyRiskScore(report);
             sw.Stop();
             report.ScanDurationMs = sw.ElapsedMilliseconds;
             report.ScannedAtUtc = DateTime.UtcNow;
@@ -531,6 +543,7 @@ public sealed class ScanOrchestrator : IDisposable
         // === Phase 1: Instant L0 Cache Pre-Filter ===
         var uncachedFiles = new List<string>();
         var yaraCandidates = new List<string>();
+        var listedVersions = new Dictionary<string, (long Length, DateTime Written)>(StringComparer.OrdinalIgnoreCase);
         int sizeLimitMb = quickScanMode ? Math.Min(25, Math.Max(5, Settings.Current.MaxScanFileSizeMb)) : Math.Max(1, Settings.Current.MaxScanFileSizeMb);
         long maxBytes = sizeLimitMb * 1024L * 1024L;
 
@@ -561,6 +574,7 @@ public sealed class ScanOrchestrator : IDisposable
                 }
 
                 uncachedFiles.Add(file);
+                listedVersions[file] = (fi.Length, fi.LastWriteTimeUtc);
                 if (!ShouldFastSkipMedia(file, forceDeepScan))
                 {
                     yaraCandidates.Add(file);
@@ -583,7 +597,7 @@ public sealed class ScanOrchestrator : IDisposable
                 : "完成快取比對..."
         });
 
-        // === Phase 2: ONE Batched YARA-X Scan (--compiled-rules + --scan-list) ===
+        // === Phase 2: Batched YARA-X Scan (--compiled-rules + --scan-list) ===
         var batchYaraMap = new Dictionary<string, List<EvidenceItem>>(StringComparer.OrdinalIgnoreCase);
         var yaraIncompleteFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool usedBatchYara = false;
@@ -591,18 +605,7 @@ public sealed class ScanOrchestrator : IDisposable
         if (Settings.Current.EnableYaraX && YaraX.IsAvailable && yaraCandidates.Count > 0)
         {
             usedBatchYara = true;
-            const int chunkSize = 500;
-            for (int i = 0; i < yaraCandidates.Count; i += chunkSize)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var chunk = yaraCandidates.Skip(i).Take(chunkSize).ToList();
-                var (chunkHits, incomplete) = await YaraX.ScanBatchWithStatusAsync(chunk, lowCpu, cancellationToken);
-                yaraIncompleteFiles.UnionWith(incomplete);
-                foreach (var kv in chunkHits)
-                {
-                    batchYaraMap[kv.Key] = kv.Value;
-                }
-            }
+            (batchYaraMap, yaraIncompleteFiles) = await YaraX.ScanBatchWithStatusAsync(yaraCandidates, lowCpu, cancellationToken, maxBytes);
         }
 
         // === Phase 3: L0 Authenticode + L1 PE/Script + L2 ClamAV/Cloud ===
@@ -615,12 +618,14 @@ public sealed class ScanOrchestrator : IDisposable
         await Parallel.ForEachAsync(uncachedFiles, parallelOpts, async (file, ct) =>
         {
             batchYaraMap.TryGetValue(file, out var yaraHits);
+            // The batch scan of a large folder takes a while: what it says about a file changed since then is outdated
+            bool batchIsCurrent = usedBatchYara && IsUnchanged(file, listedVersions[file]);
             var r = await ScanFileAsync(
                 file,
                 forceDeepScan,
                 clamdUp,
                 precomputedYaraHits: yaraHits,
-                skipIndividualYara: usedBatchYara,
+                skipIndividualYara: batchIsCurrent,
                 quickScanMode: quickScanMode,
                 yaraBatchIncomplete: yaraIncompleteFiles.Contains(file),
                 cancellationToken: ct);
@@ -779,6 +784,13 @@ public sealed class ScanOrchestrator : IDisposable
         return paths.ToList();
     }
 
+    /// <summary>Aggregates the evidence into a transparent risk score (0–100).</summary>
+    private static void ApplyRiskScore(FileScanReport report)
+    {
+        report.RiskScore = Math.Clamp(report.Evidences.Sum(e => e.ScoreDelta), 0, 100);
+        report.ThreatLevel = ClassifyScore(report.RiskScore);
+    }
+
     private static ThreatLevel ClassifyScore(int score) => score switch
     {
         >= 80 => ThreatLevel.Critical,
@@ -787,6 +799,19 @@ public sealed class ScanOrchestrator : IDisposable
         >= 15 => ThreatLevel.Low,
         _ => ThreatLevel.Clean
     };
+
+    private static bool IsUnchanged(string file, (long Length, DateTime Written) version)
+    {
+        try
+        {
+            var fi = new FileInfo(file);
+            return fi.Exists && fi.Length == version.Length && fi.LastWriteTimeUtc == version.Written;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     private static async Task<string> ComputeSha256Async(string filePath, CancellationToken ct)
     {
