@@ -100,3 +100,8 @@ jobs:
       - name: Upgrade from v1.0.4
         shell: pwsh
         run: .github/scripts/Test-Upgrade.ps1 -PublishDir "$env:RUNNER_TEMP\app"
+
+      # Windows PowerShell 5.1: what a user runs Build-Portable.ps1 with
+      - name: Portable edition
+        shell: powershell
+        run: .github/scripts/Test-Portable.ps1

@@ -12,7 +12,7 @@ SentinelGuard 是一套專為 Windows 設計、**隱私優先、透明可解釋�
 | **L3 行為監控 EDR** | `SysmonMonitorService`、`SigmaRuleEngine`、`ProcessActionService` | 內建 7 條 MITRE ATT&CK Sigma 行為規則；自動偵測並透過 `wevtapi.dll` 訂閱微軟官方 **Sysmon** 核心事件（未安裝 Sysmon 時自動降級為免管理員行程監控），支援行程凍結／恢復／終止（含核心系統行程防誤殺保護） |
 
 ## 其他核心模組
-- **主程式線上自動更新 (`AppUpdateService`)**：透過 GitHub Releases API（預設追蹤 `c07411994-star/SentinelGuard`）自動檢查新版本，下載 `SentinelGuard-app.zip` 並驗證 `.sha256` 雜湊以排除下載損毀，自動原地更新並重啟；替換失敗時會還原舊版並提示，不會反覆重試同一版本。設定、快取、隔離庫、離線病毒庫與攜帶版私有 `.NET 9` 環境都會保留；`rules/` 內的內建規則檔會被新版覆寫，自行新增的規則檔不受影響。雜湊檔與更新檔來自同一個 Release，無法防範發布帳號遭入侵。
+- **主程式線上自動更新 (`AppUpdateService`)**：透過 GitHub Releases API（預設追蹤 `c07411994-star/SentinelGuard`）自動檢查新版本，下載 `SentinelGuard-app.zip` 並驗證 `.sha256` 雜湊以排除下載損毀，自動原地更新並重啟；替換失敗時會還原舊版並提示，不會反覆重試同一版本。設定、快取、隔離庫、離線病毒庫與 `tools/` 都會保留；`rules/` 內的內建規則檔會被新版覆寫，自行新增的規則檔不受影響。雜湊檔與更新檔來自同一個 Release，無法防範發布帳號遭入侵。隨身版升級到 v1.1.0 後，舊的 `runtime\` 資料夾不再使用，可以自行刪除。程式不會自動刪它。
 - **即時對外網路連線監控與輕量防火牆 (`NetworkMonitorService`)**：透過原生 Win32 `iphlpapi.dll` 即時盤點全機對外 TCP 連線與所屬行程，比對隨附離線＋可自動同步之 **abuse.ch Feodo Tracker / Emerging Threats** 惡意 C2 IP 黑名單與高風險 LOLBin／後門埠偵測；支援一鍵透過 Windows 防火牆**禁止指定程式聯網**（含預選 `.exe` 斷網與核心系統行程防誤鎖護欄）、封鎖遠端 IP，以及集中式已封鎖規則清單與一鍵解除封鎖。
 - **22 條個人高危 YARA-X 規則庫**：涵蓋竊密木馬（瀏覽器密碼／Discord Token／加密錢包／剪貼簿劫持）、常見遠端木馬（AsyncRAT／Quasar／Remcos／njRAT）、AI／GitHub 惡意 Python／Node.js／批次腳本、惡意 `.lnk`／`.hta`／巨集與 UAC 繞過。
 - **右下角系統匣常駐 (`TrayIconManager`)**：點右上角 `✕` 或側邊欄按鈕即可縮入系統匣背景防護（不佔工作列），支援雙擊叫回、右鍵快速掃描／更新病毒庫／完全結束、背景威脅氣球通知與選配 Windows 開機自動啟動（`--minimized`）。
@@ -34,7 +34,7 @@ dotnet build SentinelGuard.sln -c Release
 # 執行自動化端對端驗證測試（每次 push 也會由 GitHub Actions 在 Windows 上執行）
 dotnet run --project SentinelGuard.Tests\SentinelGuard.Tests.csproj -c Release
 
-# 一鍵重新打包完整離線隨身移動版 (含私有 .NET 9、YARA-X、ClamAV 與離線病毒庫)
+# 一鍵重新打包完整離線隨身移動版 (含 .NET 10 執行環境、YARA-X、ClamAV 與離線病毒庫)
 powershell -ExecutionPolicy Bypass -File .\Build-Portable.ps1
 ```
 

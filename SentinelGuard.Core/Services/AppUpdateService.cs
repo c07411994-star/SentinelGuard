@@ -39,7 +39,7 @@ public sealed class StagedAppUpdate
 /// GitHub Releases Online Self-Updater:
 /// Supports both clean multi-file SentinelGuard-app.zip (preferred) and single-file SentinelGuard.exe,
 /// with mandatory SHA-256 verification, two-phase silent background staging, and atomic relaunch
-/// preserving runtime/tools/rules/data.
+/// preserving tools/rules/data.
 /// </summary>
 public sealed class AppUpdateService
 {
@@ -479,7 +479,6 @@ public sealed class AppUpdateService
         const string xcopy = "\"%SystemRoot%\\System32\\xcopy.exe\" /e /y /r /q /i";
         const string sleep = "\"%SystemRoot%\\System32\\ping.exe\" -n 2 127.0.0.1 >nul";
         var target = Esc(Path.TrimEndingDirectorySeparator(staged.TargetDirectory));
-        var runtimeDir = Path.Combine(staged.TargetDirectory, "runtime");
 
         // A leftover new file (e.g. hostfxr.dll) can stop the restored version from starting
         // A path that is a folder in the target is skipped: del on a folder deletes the files in it
@@ -523,12 +522,6 @@ public sealed class AppUpdateService
             ":relaunch",
             $"rmdir /s /q \"{Esc(staged.StageDirectory)}\" >nul 2>&1"
         ];
-
-        if (Directory.Exists(runtimeDir))
-        {
-            lines.Add($"set \"DOTNET_ROOT={Esc(runtimeDir)}\"");
-            lines.Add("set \"DOTNET_MULTILEVEL_LOOKUP=0\"");
-        }
 
         lines.Add($"start \"\" \"{Esc(staged.TargetExecutablePath)}\" %RELAUNCH_ARGS%");
         lines.Add("del \"%~f0\"");

@@ -14,43 +14,26 @@ Start-Sleep -Milliseconds 600
 
 Write-Host "=== 2. 編譯發布 SentinelGuard (含原生盾牌圖示，避開單檔加殼誤報) ==="
 $publishDir = Join-Path $ProjectRoot "publish_clean"
+# Cleared first: Publish-App.ps1 refuses a folder that an older framework-dependent build left behind
 if (Test-Path $publishDir) { Remove-Item -Path $publishDir -Recurse -Force -ErrorAction SilentlyContinue }
-dotnet publish (Join-Path $ProjectRoot "SentinelGuard.UI\SentinelGuard.UI.csproj") `
-    -c Release -r win-x64 --self-contained false `
-    -p:PublishSingleFile=false -p:DebugType=none -p:_RequiresILLinkPack=false `
-    -o $publishDir
-if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
+& (Join-Path $ProjectRoot "Publish-App.ps1") -OutputDir $publishDir
 
 Write-Host "=== 3. 建立移動版目錄結構：$OutputRoot ==="
 if (Test-Path $OutputRoot) { Remove-Item -Path $OutputRoot -Recurse -Force }
 $dirs = @(
     $OutputRoot,
-    (Join-Path $OutputRoot "rules\yara"),
-    (Join-Path $OutputRoot "rules\sigma"),
-    (Join-Path $OutputRoot "rules\network"),
     (Join-Path $OutputRoot "tools\clamav"),
-    (Join-Path $OutputRoot "data\clamav\db"),
-    (Join-Path $OutputRoot "runtime\host\fxr"),
-    (Join-Path $OutputRoot "runtime\shared\Microsoft.NETCore.App"),
-    (Join-Path $OutputRoot "runtime\shared\Microsoft.WindowsDesktop.App")
+    (Join-Path $OutputRoot "data\clamav\db")
 )
 foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 
-# Core app binaries (clean multi-file .NET 9 build with native embedded shield icon) + portable flag
-foreach ($f in @("SentinelGuard.exe", "SentinelGuard.dll", "SentinelGuard.Core.dll", "SentinelGuard.deps.json", "SentinelGuard.runtimeconfig.json")) {
-    $srcFile = Join-Path $publishDir $f
-    if (Test-Path $srcFile) { Copy-Item $srcFile (Join-Path $OutputRoot $f) -Force }
-}
+# The whole published folder (app, its own .NET runtime and rules) + portable flag
+Copy-Item (Join-Path $publishDir "*") $OutputRoot -Recurse -Force
 $icoSrc = Join-Path $ProjectRoot "SentinelGuard.UI\Assets\SentinelGuard.ico"
 if (Test-Path $icoSrc) {
     Copy-Item $icoSrc (Join-Path $OutputRoot "SentinelGuard.ico") -Force
 }
 Set-Content -Path (Join-Path $OutputRoot "portable.flag") -Value "SentinelGuard Portable Mode Enabled" -Encoding UTF8
-
-# Rules
-Copy-Item (Join-Path $ProjectRoot "rules\yara\*") (Join-Path $OutputRoot "rules\yara\") -Force
-Copy-Item (Join-Path $ProjectRoot "rules\sigma\*") (Join-Path $OutputRoot "rules\sigma\") -Force
-Copy-Item (Join-Path $ProjectRoot "rules\network\*") (Join-Path $OutputRoot "rules\network\") -Force
 
 # Copy cached online malicious IP blocklist into portable data if already synced
 $localNetList = Join-Path $env:LOCALAPPDATA "SentinelGuard\network_blocklist.txt"
@@ -88,26 +71,8 @@ if (Test-Path $localDb) {
     Copy-Item (Join-Path $localDb "*") (Join-Path $OutputRoot "data\clamav\db\") -Force
 }
 
-# Bundled private .NET 9 Desktop Runtime (so it runs on PCs without .NET 9 installed!)
-Write-Host "=== 6. 封裝私有 .NET 9 桌面執行環境 (免裝 .NET 即可啟動) ==="
-$dotnetRoot = "C:\Program Files\dotnet"
-$netVer = (Get-ChildItem "$dotnetRoot\shared\Microsoft.WindowsDesktop.App" -Directory | Where-Object { $_.Name -match "^9\.\d+\.\d+$" } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).Name
-if ($netVer) {
-    Copy-Item "$dotnetRoot\dotnet.exe" (Join-Path $OutputRoot "runtime\dotnet.exe") -Force
-    Copy-Item "$dotnetRoot\host\fxr\$netVer" (Join-Path $OutputRoot "runtime\host\fxr\$netVer") -Recurse -Force
-    Copy-Item "$dotnetRoot\shared\Microsoft.NETCore.App\$netVer" (Join-Path $OutputRoot "runtime\shared\Microsoft.NETCore.App\$netVer") -Recurse -Force
-    Copy-Item "$dotnetRoot\shared\Microsoft.WindowsDesktop.App\$netVer" (Join-Path $OutputRoot "runtime\shared\Microsoft.WindowsDesktop.App\$netVer") -Recurse -Force
-}
-
-# Clean CMD portable launcher (avoids wscript.exe/.vbs antivirus false positives)
-$batContent = @'
-@echo off
-setlocal
-set "BASE=%~dp0"
-set "DOTNET_ROOT=%BASE%runtime"
-set "DOTNET_MULTILEVEL_LOOKUP=0"
-start "" "%BASE%SentinelGuard.exe"
-'@
+# Clean CMD portable launcher (avoids wscript.exe/.vbs antivirus false positives); existing shortcuts point here
+$batContent = '@echo off', 'start "" "%~dp0SentinelGuard.exe"'
 Set-Content -Path (Join-Path $OutputRoot "啟動_SentinelGuard.bat") -Value $batContent -Encoding ASCII
 
 # Create a ready-to-use Windows shortcut with our unified shield icon
@@ -119,7 +84,7 @@ try {
     $lnk.WorkingDirectory = ""
     $lnk.WindowStyle = 7
     $lnk.IconLocation = (Join-Path $OutputRoot "SentinelGuard.ico") + ",0"
-    $lnk.Description = "啟動 SentinelGuard 隨身移動版（使用私有 .NET 9 環境）"
+    $lnk.Description = "啟動 SentinelGuard 隨身移動版"
     $lnk.Save()
 } catch {}
 
@@ -129,8 +94,8 @@ SentinelGuard 隨身移動版 (Windows x64 離線完全套件)
 ====================================================
 
 【如何啟動（完全免安裝）】
-1. 雙擊「啟動_SentinelGuard.bat」（會自動使用隨附私有 .NET 9 環境，無需系統預裝 .NET）
-   - 若目標電腦已安裝 .NET 9 桌面執行環境，也可直接雙擊「SentinelGuard.exe」。
+1. 可直接雙擊「SentinelGuard.exe」，不需安裝 .NET。
+   - 「啟動_SentinelGuard.bat」也能啟動，原有的捷徑可以繼續使用。
 
 【無網路環境下具備的 4 層離線防護能力】
 1. 數位簽章與快取加速：原生驗證 Windows 執行檔數位簽章，並將快取儲存在本資料夾 data\ 內。
@@ -151,7 +116,7 @@ $totalMb = (Get-ChildItem $OutputRoot -Recurse -File | Measure-Object Length -Su
 Write-Host ("=== 移動版組裝完成！總大小：{0:N1} MB ===" -f $totalMb)
 
 if (-not $SkipZip) {
-    Write-Host "=== 7. 壓縮打包為可攜 ZIP：$ZipPath ==="
+    Write-Host "=== 6. 壓縮打包為可攜 ZIP：$ZipPath ==="
     if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
     Compress-Archive -Path $OutputRoot -DestinationPath $ZipPath -CompressionLevel Optimal
     $zipMb = (Get-Item $ZipPath).Length / 1MB
