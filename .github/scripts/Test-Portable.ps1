@@ -17,6 +17,8 @@ function Assert([bool]$Condition, [string]$Message) {
 & (Join-Path $repo 'Build-Portable.ps1') -OutputRoot $portable -SkipZip
 
 Assert (-not (Test-Path (Join-Path $portable 'runtime'))) 'the bundle still has a runtime folder'
+# yr.exe is on the runner's PATH; checked before the start because the app would compile the rules itself
+Assert (Test-Path (Join-Path $portable 'data\compiled_rules.yarc')) 'the YARA rules were not precompiled'
 $exe = Join-Path $portable 'SentinelGuard.exe'
 # The app writes this on its first start; the build already creates data\ itself
 $settings = Join-Path $portable 'data\settings.json'
