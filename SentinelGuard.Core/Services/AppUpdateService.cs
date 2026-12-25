@@ -463,7 +463,8 @@ public sealed class AppUpdateService
 
     /// <summary>
     /// Builds the batch script that swaps the binaries once this process has exited. If the copy keeps failing it
-    /// puts the previous files back, and relaunches with --update-failed instead of claiming success.
+    /// removes the files only the new version has, puts the previous files back, and relaunches with --update-failed
+    /// instead of claiming success. Call it before the copy: the new files are those not yet in the target.
     /// </summary>
     public static string BuildSwapScript(
         StagedAppUpdate staged,
@@ -479,8 +480,14 @@ public sealed class AppUpdateService
         var target = Esc(Path.TrimEndingDirectorySeparator(staged.TargetDirectory));
         var runtimeDir = Path.Combine(staged.TargetDirectory, "runtime");
 
-        var lines = new List<string>
-        {
+        // A leftover new file (e.g. hostfxr.dll) can stop the restored version from starting
+        var removeAddedFiles = Directory.EnumerateFiles(staged.PayloadDirectory, "*", SearchOption.AllDirectories)
+            .Select(file => Path.Combine(staged.TargetDirectory, Path.GetRelativePath(staged.PayloadDirectory, file)))
+            .Where(destination => !File.Exists(destination))
+            .Select(destination => $"del /f /q \"{Esc(destination)}\" >nul 2>&1");
+
+        List<string> lines =
+        [
             "@echo off",
             "chcp 65001 >nul",
             "set /a attempts=0",
@@ -493,6 +500,7 @@ public sealed class AppUpdateService
             sleep,
             "goto retry",
             ":failed",
+            .. removeAddedFiles,
             $"{xcopy} \"{Esc(backupDirectory)}\\*\" \"{target}\\\" >nul 2>&1",
             $"set \"RELAUNCH_ARGS={BuildRelaunchArguments(relaunchMinimized, failedVersion: staged.Version)}\"",
             "goto relaunch",
@@ -500,7 +508,7 @@ public sealed class AppUpdateService
             $"set \"RELAUNCH_ARGS={BuildRelaunchArguments(relaunchMinimized, notifyUpdatedVersion ? staged.Version : null)}\"",
             ":relaunch",
             $"rmdir /s /q \"{Esc(staged.StageDirectory)}\" >nul 2>&1"
-        };
+        ];
 
         if (Directory.Exists(runtimeDir))
         {
