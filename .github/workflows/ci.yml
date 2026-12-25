@@ -59,7 +59,7 @@ jobs:
           }
 
       - name: Validate YARA rules
-        run: yr check rules/yara
+        run: yr compile --disable-warnings --output "$env:RUNNER_TEMP\rules.yarc" rules/yara
 
       - name: End-to-end & regression tests
         run: dotnet run --project SentinelGuard.Tests -c Release --no-build
