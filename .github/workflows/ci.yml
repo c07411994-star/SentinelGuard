@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  YARAX_VERSION: '1.25.0'
+  CLAMAV_VERSION: '1.5.5'
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Build (warnings as errors)
+        run: dotnet build SentinelGuard.sln -c Release -warnaserror
+
+      - name: Cache scan engines
+        id: engines
+        uses: actions/cache@v4
+        with:
+          path: engines
+          key: engines-yr${{ env.YARAX_VERSION }}-clam${{ env.CLAMAV_VERSION }}
+
+      - name: Download scan engines
+        if: steps.engines.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest "https://github.com/VirusTotal/yara-x/releases/download/v$env:YARAX_VERSION/yara-x-v$env:YARAX_VERSION-x86_64-pc-windows-msvc.zip" -OutFile yr.zip
+          Invoke-WebRequest "https://github.com/Cisco-Talos/clamav/releases/download/clamav-$env:CLAMAV_VERSION/clamav-$env:CLAMAV_VERSION.win.x64.zip" -OutFile clam.zip
+          Expand-Archive yr.zip engines\yara
+          Expand-Archive clam.zip engines\clamav
+          Get-ChildItem engines -Recurse -Include *.pdb,*.lib | Remove-Item -Force
+
+      - name: Add engines to PATH
+        shell: pwsh
+        run: |
+          foreach ($exe in 'yr.exe', 'clamd.exe') {
+            $found = Get-ChildItem engines -Recurse -Filter $exe | Select-Object -First 1
+            if (-not $found) { throw "$exe not found" }
+            $found.DirectoryName | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Validate YARA rules
+        run: yr check rules/yara
+
+      - name: End-to-end & regression tests
+        run: dotnet run --project SentinelGuard.Tests -c Release --no-build
