@@ -849,7 +849,19 @@ try
     }
 
     // 30. Update swap script, executed for real: success path, and rollback when a file stays locked
-    async Task<(string Target, bool Finished)> RunSwapAsync(string name, bool lockTarget)
+    static string ReadShared(string file)
+    {
+        try
+        {
+            using var reader = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+            return reader.ReadToEnd().Trim();
+        }
+        catch (IOException) { return "(unreadable)"; }
+    }
+
+    // holdNewFile: keeps b_new.dll open like a scanner would, either until the first rollback pass is over or for good
+    async Task<(string Target, bool Finished, string Script, bool Held)> RunSwapAsync(string name, bool lockTarget,
+        bool holdNewFile = false, bool releaseNewFile = true, int maxAttempts = 2)
     {
         var root = Path.Combine(tempRoot, name);
         var target = Path.Combine(root, "app & (x) 100%");
@@ -868,6 +880,12 @@ try
         File.WriteAllText(Path.Combine(payload, "rules", "r.yar"), "new");
         // Only the new version has this one; xcopy copies it before it reaches the locked z.txt
         File.WriteAllText(Path.Combine(payload, "b_new.dll"), "new");
+        // Stands for a file already replaced that sorts after the locked one: the restore must get past z.txt
+        if (lockTarget)
+        {
+            File.WriteAllText(Path.Combine(target, "zz.txt"), "new");
+            File.WriteAllText(Path.Combine(backup, "zz.txt"), "old");
+        }
         // The relaunched "app" is a copy of this test executable, which records its arguments
         foreach (var f in Directory.GetFiles(AppContext.BaseDirectory)) File.Copy(f, Path.Combine(target, Path.GetFileName(f)));
         var launcher = Path.Combine(target, "SentinelGuard.Tests.exe");
@@ -877,7 +895,7 @@ try
         {
             Version = "9.9.9", StageDirectory = stage, PayloadDirectory = payload,
             TargetDirectory = target, TargetExecutablePath = launcher
-        }, backup, relaunchMinimized: true, notifyUpdatedVersion: true, maxAttempts: 2);
+        }, backup, relaunchMinimized: true, notifyUpdatedVersion: true, maxAttempts: maxAttempts);
         var bat = Path.Combine(root, "swap.bat");
         File.WriteAllText(bat, script, new UTF8Encoding(false));
 
@@ -886,22 +904,65 @@ try
             { UseShellExecute = false, CreateNoWindow = true };
         psi.Environment["SG_TEST_ARGS_FILE"] = argsTxt;
         using var proc = System.Diagnostics.Process.Start(psi)!;
+        FileStream? scanner = null;
+        bool held = false;
+        if (holdNewFile)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (scanner is null && clock.Elapsed.TotalSeconds < 15)
+            {
+                try { scanner = new FileStream(Path.Combine(target, "b_new.dll"), FileMode.Open, FileAccess.Read, FileShare.Read); }
+                catch (IOException) { await Task.Delay(20); }
+            }
+            // a.txt reads "old" again only after the restore, which follows the first delete attempt
+            while (scanner is not null && !held && clock.Elapsed.TotalSeconds < 15)
+            {
+                held = ReadShared(Path.Combine(target, "a.txt")) == "old";
+                if (!held) await Task.Delay(20);
+            }
+            if (releaseNewFile) scanner?.Dispose();
+        }
+        using var keptOpen = scanner;
         await Task.WhenAny(proc.WaitForExitAsync(), Task.Delay(20_000));
         for (int i = 0; i < 100 && !File.Exists(argsTxt); i++) await Task.Delay(100);
         await Task.Delay(300);
-        return (target, !Directory.Exists(stage) && File.Exists(argsTxt));
+        return (target, !Directory.Exists(stage) && File.Exists(argsTxt), script, held);
     }
 
-    var swapResults = await Task.WhenAll(RunSwapAsync("swap_ok", false), RunSwapAsync("swap_locked", true));
+    var swapResults = await Task.WhenAll(RunSwapAsync("swap_ok", false), RunSwapAsync("swap_locked", true),
+        RunSwapAsync("swap_scanned", true, holdNewFile: true, maxAttempts: 8),
+        RunSwapAsync("swap_held", true, holdNewFile: true, releaseNewFile: false, maxAttempts: 4));
     string ReadIn(int i, string f) => File.Exists(Path.Combine(swapResults[i].Target, f)) ? File.ReadAllText(Path.Combine(swapResults[i].Target, f)).Trim() : "(missing)";
     AssertCheck(swapResults[0].Finished && ReadIn(0, "a.txt") == "new" && ReadIn(0, "z.txt") == "new" &&
                 File.Exists(Path.Combine(swapResults[0].Target, "rules", "r.yar")) && ReadIn(0, "b_new.dll") == "new" &&
                 ReadIn(0, "args.txt") == "--minimized --updated-to 9.9.9",
         "回歸 #30a: 更新腳本實際替換檔案並重新啟動", $"a={ReadIn(0, "a.txt")}, args={ReadIn(0, "args.txt")}");
+    static bool Deletes(string script, string file) =>
+        script.Split("\r\n").Any(line => line.StartsWith("del /f", StringComparison.Ordinal) && line.Contains($"\\{file}\""));
+
+    // A payload file whose target path is a folder of the user's: del on a folder would empty it
+    var clashTarget = Path.Combine(tempRoot, "swap_clash", "app");
+    var clashPayload = Path.Combine(tempRoot, "swap_clash", "files");
+    Directory.CreateDirectory(Path.Combine(clashTarget, "userdir"));
+    Directory.CreateDirectory(clashPayload);
+    File.WriteAllText(Path.Combine(clashPayload, "userdir"), "new");
+    File.WriteAllText(Path.Combine(clashPayload, "added.dll"), "new");
+    var clashScript = AppUpdateService.BuildSwapScript(new StagedAppUpdate
+    {
+        Version = "9.9.9", StageDirectory = Path.Combine(tempRoot, "swap_clash"), PayloadDirectory = clashPayload,
+        TargetDirectory = clashTarget, TargetExecutablePath = Path.Combine(clashTarget, "SentinelGuard.exe")
+    }, Path.Combine(tempRoot, "swap_clash", "backup"), relaunchMinimized: false, notifyUpdatedVersion: false);
+    bool onlyNewFilesListed = Deletes(swapResults[1].Script, "b_new.dll") && !Deletes(swapResults[1].Script, "a.txt") &&
+        !Deletes(swapResults[1].Script, "z.txt") && Deletes(clashScript, "added.dll") && !Deletes(clashScript, "userdir");
+
     AssertCheck(swapResults[1].Finished && ReadIn(1, "a.txt") == "old" && ReadIn(1, "z.txt") == "old" &&
                 ReadIn(1, "b_new.dll") == "(missing)" && !File.Exists(Path.Combine(swapResults[1].Target, "rules", "r.yar")) &&
-                ReadIn(1, "args.txt") == "--minimized --update-failed 9.9.9",
-        "回歸 #30b: 更新失敗時還原舊版並如實回報", $"a={ReadIn(1, "a.txt")}, b_new={ReadIn(1, "b_new.dll")}, args={ReadIn(1, "args.txt")}");
+                ReadIn(1, "args.txt") == "--minimized --update-failed 9.9.9" && ReadIn(1, "zz.txt") == "old" && onlyNewFilesListed &&
+                swapResults[2].Held && swapResults[2].Finished && ReadIn(2, "b_new.dll") == "(missing)" &&
+                swapResults[3].Held && swapResults[3].Finished && ReadIn(3, "a.txt") == "old" && ReadIn(3, "b_new.dll") == "new",
+        "回歸 #30b: 更新失敗時還原舊版並如實回報", $"a={ReadIn(1, "a.txt")}, b_new={ReadIn(1, "b_new.dll")}, zz={ReadIn(1, "zz.txt")}, " +
+        $"listed={onlyNewFilesListed}, scanned={swapResults[2].Held}/{swapResults[2].Finished}/{ReadIn(2, "b_new.dll")}, " +
+        $"held={swapResults[3].Held}/{swapResults[3].Finished}/{ReadIn(3, "b_new.dll")}, args={ReadIn(1, "args.txt")}");
 
     // 31. Every shipped rule file is embedded, so an install without a rules folder still has the full set
     var shipped = Directory.GetFiles(rulesDir, "*", SearchOption.AllDirectories).Select(Path.GetFileName).ToList();
