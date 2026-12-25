@@ -19,6 +19,8 @@ function Assert([bool]$Condition, [string]$Message) {
 Assert (-not (Test-Path (Join-Path $portable 'runtime'))) 'the bundle still has a runtime folder'
 # yr.exe is on the runner's PATH; checked before the start because the app would compile the rules itself
 Assert (Test-Path (Join-Path $portable 'data\compiled_rules.yarc')) 'the YARA rules were not precompiled'
+# Without it the app would keep its data in the user's profile
+Assert (Test-Path (Join-Path $portable 'portable.flag')) 'portable.flag is missing'
 $exe = Join-Path $portable 'SentinelGuard.exe'
 # The app writes this on its first start; the build already creates data\ itself
 $settings = Join-Path $portable 'data\settings.json'
@@ -62,3 +64,6 @@ finally {
         $left.WaitForExit()
     }
 }
+
+# taskkill leaves its own exit code behind, which would otherwise become the result of the step
+exit 0

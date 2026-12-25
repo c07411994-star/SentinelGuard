@@ -23,7 +23,7 @@ jobs:
         run: |
           # Runs without a tag leave the version empty and use the one from the csproj
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            if ($env:GITHUB_REF_NAME -cnotmatch '^v\d+\.\d+\.\d+$') { throw "Release tags must look like v1.2.3, got '$env:GITHUB_REF_NAME'" }
+            if ($env:GITHUB_REF_NAME -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Release tags must look like v1.2.3, got '$env:GITHUB_REF_NAME'" }
             "version=$($env:GITHUB_REF_NAME.Substring(1))" >> $env:GITHUB_OUTPUT
           }
 
