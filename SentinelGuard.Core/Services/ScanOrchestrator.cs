@@ -596,8 +596,8 @@ public sealed class ScanOrchestrator : IDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var chunk = yaraCandidates.Skip(i).Take(chunkSize).ToList();
-                var (chunkHits, completed) = await YaraX.ScanBatchWithStatusAsync(chunk, lowCpu, cancellationToken);
-                if (!completed) yaraIncompleteFiles.UnionWith(chunk);
+                var (chunkHits, incomplete) = await YaraX.ScanBatchWithStatusAsync(chunk, lowCpu, cancellationToken);
+                yaraIncompleteFiles.UnionWith(incomplete);
                 foreach (var kv in chunkHits)
                 {
                     batchYaraMap[kv.Key] = kv.Value;

@@ -969,6 +969,235 @@ try
     var embedded = typeof(ScanOrchestrator).Assembly.GetManifestResourceNames();
     var notEmbedded = shipped.Where(f => !embedded.Any(r => r.EndsWith("." + f, StringComparison.Ordinal))).ToList();
     AssertCheck(notEmbedded.Count == 0, "回歸 #31: 所有隨附規則檔皆已內嵌", string.Join(", ", notEmbedded));
+
+    // ==================== PART D: FINAL REVIEW REGRESSIONS ====================
+
+    // 32. yr.exe reports a timeout or an unreadable file but exits with 0, or does not exit at all
+    var yrRules = Path.Combine(tempRoot, "yr_rules");
+    Directory.CreateDirectory(Path.Combine(yrRules, "yara"));
+    // The endless rule only applies to files that ask for it, so its cost does not depend on the machine
+    File.WriteAllText(Path.Combine(yrRules, "yara", "probe.yar"), """
+        rule SG_Probe { strings: $a = "SG_FIND_ME" condition: $a }
+        rule SG_Endless { strings: $s = "SG_NEVER_ENDS" condition: $s and
+            for any i in (0..100000000) : (for any j in (0..100000000) : (uint8(i % 7) + uint8(j % 5) == 1000)) }
+        """);
+    using (var yrOrch = new ScanOrchestrator(yrRules, Path.Combine(tempRoot, "yr_appdata")))
+    {
+        yrOrch.Settings.Current.LowCpuModeEnabled = false; // --cpu-limit makes yr sleep three times the scan time
+        yrOrch.YaraX.RunTimeout = TimeSpan.FromSeconds(1);
+
+        // 32a. More files than yr's queue holds, and both of its threads stuck on the first two
+        var manyDir = Path.Combine(tempRoot, "yr_many");
+        Directory.CreateDirectory(manyDir);
+        for (int i = 1; i <= 210; i++)
+        {
+            File.WriteAllText(Path.Combine(manyDir, $"{i:000}.txt"), i switch { 1 or 2 => "SG_NEVER_ENDS", 60 or 210 => "SG_FIND_ME", _ => $"plain {i}" });
+        }
+        List<FileScanReport> many = [];
+        string manyNote = "";
+        using (var hangGuard = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            try { many = await yrOrch.ScanFoldersAsync([manyDir], cancellationToken: hangGuard.Token); }
+            catch (OperationCanceledException) { manyNote = "HUNG, "; }
+            manyNote += $"{clock.Elapsed.TotalSeconds:F1}s";
+        }
+        var unsure = many.Where(r => r.IsIncomplete).Select(r => r.FileName).Order().ToList();
+        var found = many.Where(r => r.Evidences.Count(e => e.RuleName == "SG_Probe") == 1).Select(r => r.FileName).Order().ToList();
+        AssertCheck(many.Count == 210 && unsure.SequenceEqual(["001.txt", "002.txt"]) && found.SequenceEqual(["060.txt", "210.txt"]),
+            "回歸 #32a: YARA-X 逾時後會分批重試，只有真正無法完成的檔案標示為未完成",
+            $"{manyNote}, files={many.Count}, incomplete=[{string.Join(",", unsure.Take(5))}], hits=[{string.Join(",", found)}]");
+
+        // 32b. An unfinished scan is never presented as safe
+        var unfinished = new FileScanReport { FilePath = "x", IsIncomplete = true };
+        var totals = FileScanReport.DescribeTotals([unfinished, new FileScanReport { FilePath = "y" }]);
+        AssertCheck(unfinished.ThreatLevelDisplay != "安全" && totals.Contains("1 個檔案未能完整檢查") &&
+                    new FileScanReport { FilePath = "y" }.ThreatLevelDisplay == "安全" &&
+                    FileScanReport.DescribeTotals([new FileScanReport { FilePath = "y" }]).EndsWith("未發現威脅。"),
+            "回歸 #32b: 未完成的掃描不得顯示為安全", $"{unfinished.ThreatLevelDisplay}; {totals}");
+
+        // 32c. An error about one file affects only that file
+        string InMany(int i) => Path.Combine(manyDir, $"{i:000}.txt");
+        var goneFile = Path.Combine(manyDir, "gone.txt");
+        using (new FileStream(InMany(4), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var (errorHits, errorFiles) = await yrOrch.YaraX.ScanBatchWithStatusAsync([InMany(3), goneFile, InMany(4), InMany(60)], lowCpuMode: false);
+            AssertCheck(errorFiles.SetEquals([goneFile, InMany(4)]) && errorHits.ContainsKey(InMany(60)),
+                "回歸 #32c: 批次中遺失或鎖定的檔案只影響自己", string.Join(",", errorFiles.Select(Path.GetFileName)));
+        }
+
+        // 32d. Single files: a timeout is not a clean result, and cancelling kills yr.exe at once
+        var (_, endlessDone) = await yrOrch.YaraX.ScanFileWithStatusAsync(InMany(1), lowCpuMode: false);
+        yrOrch.YaraX.RunTimeout = TimeSpan.FromSeconds(60);
+        bool cancelThrew = false;
+        var cancelClock = System.Diagnostics.Stopwatch.StartNew();
+        using (var cancelSoon = new CancellationTokenSource(TimeSpan.FromSeconds(1)))
+        {
+            try { await yrOrch.YaraX.ScanBatchWithStatusAsync([InMany(1), InMany(2)], lowCpuMode: false, cancelSoon.Token); }
+            catch (OperationCanceledException) { cancelThrew = true; }
+        }
+        for (int i = 0; i < 20 && System.Diagnostics.Process.GetProcessesByName("yr").Length > 0; i++) await Task.Delay(100);
+        AssertCheck(!endlessDone && cancelThrew && cancelClock.Elapsed.TotalSeconds < 5 && System.Diagnostics.Process.GetProcessesByName("yr").Length == 0,
+            "回歸 #32d: 單檔逾時回報未完成，取消時立即終止 yr.exe", $"completed={endlessDone}, canceled={cancelThrew} after {cancelClock.Elapsed.TotalSeconds:F1}s");
+
+        // 32e. On Windows yr.exe expands wildcards in its arguments: "[ab].txt" would scan a.txt instead
+        yrOrch.YaraX.RunTimeout = null;
+        var globDir = Path.Combine(tempRoot, "yr_glob");
+        Directory.CreateDirectory(globDir);
+        File.WriteAllText(Path.Combine(globDir, "a.txt"), "plain");
+        var globFile = Path.Combine(globDir, "[ab].txt");
+        File.WriteAllText(globFile, "SG_FIND_ME");
+        var (globHits, _) = await yrOrch.YaraX.ScanFileWithStatusAsync(globFile, lowCpuMode: false);
+        AssertCheck(globHits.Any(h => h.RuleName == "SG_Probe"), "回歸 #32e: 檔名含萬用字元時仍掃描正確的檔案");
+
+        // 33. Files between 30 MB and the configured limit
+        var largeDir = Path.Combine(tempRoot, "yr_large");
+        Directory.CreateDirectory(largeDir);
+        var largeFile = Path.Combine(largeDir, "large.dat");
+        using (var fs = new FileStream(largeFile, FileMode.Create))
+        {
+            fs.SetLength(31457280);
+            fs.Position = fs.Length;
+            fs.Write("SG_FIND_ME"u8);
+        }
+        var largeSingle = await yrOrch.ScanFileAsync(largeFile);
+        var largeFolder = await yrOrch.ScanFoldersAsync([largeDir]);
+        AssertCheck(largeSingle.Evidences.Any(e => e.RuleName == "SG_Probe") && largeFolder.Single().Evidences.Any(e => e.RuleName == "SG_Probe"),
+            "回歸 #33: 超過 30 MB 但未達設定上限的檔案仍由 YARA 掃描", $"{largeSingle.Summary}; {largeFolder.Single().Summary}");
+
+        // 34. Evidence found before the file was locked or removed still counts
+        List<EvidenceItem> yaraHit = [new() { Layer = "L1-YARA", Engine = "YARA-X", RuleName = "SG_Probe", ScoreDelta = 65 }];
+        FileScanReport lockedHit, lockedPlain;
+        using (new FileStream(InMany(5), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            lockedHit = await yrOrch.ScanFileAsync(InMany(5), precomputedYaraHits: yaraHit, skipIndividualYara: true);
+            lockedPlain = await yrOrch.ScanFileAsync(InMany(5), forceDeepScan: true, skipIndividualYara: true);
+        }
+        var removedHit = await yrOrch.ScanFileAsync(goneFile, precomputedYaraHits: yaraHit, skipIndividualYara: true);
+        AssertCheck(lockedHit.RiskScore == 65 && lockedHit.ThreatLevel == ThreatLevel.High && lockedHit.ErrorMessage.Length > 0 &&
+                    removedHit.RiskScore == 65 && removedHit.ThreatLevel == ThreatLevel.High && lockedPlain.ThreatLevelDisplay == "未掃描",
+            "回歸 #34: 命中後檔案遭鎖定或移除，仍保留證據與風險分數",
+            $"locked={lockedHit.RiskScore}/{lockedHit.ThreatLevelDisplay}, removed={removedHit.RiskScore}/{removedHit.ThreatLevelDisplay}, plain={lockedPlain.ThreatLevelDisplay}");
+    }
+
+    // 32f. A yr.exe that never exits is killed, together with its children
+    var stuckExe = Path.Combine(tempRoot, "stuck_yr.cmd");
+    File.WriteAllText(stuckExe, "@if not \"%1\"==\"scan\" exit /b 1\r\n@ping -n 90 127.0.0.1 >nul\r\n");
+    var stuckYara = new YaraXEngine(Path.Combine(yrRules, "yara"), Path.Combine(tempRoot, "stuck_appdata"), stuckExe)
+        { RunTimeout = TimeSpan.FromSeconds(1), KillGrace = TimeSpan.FromSeconds(1) };
+    var stuckClock = System.Diagnostics.Stopwatch.StartNew();
+    HashSet<string>? stuckFiles = null;
+    using (var hangGuard = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
+    {
+        try { (_, stuckFiles) = await stuckYara.ScanBatchWithStatusAsync([betaProbe, cacheProbe], lowCpuMode: false, hangGuard.Token); }
+        catch (OperationCanceledException) { }
+    }
+    AssertCheck(stuckFiles?.Count == 2, "回歸 #32f: YARA-X 不結束時由程式強制終止並標示未完成",
+        $"{(stuckFiles is null ? "HUNG" : $"incomplete={stuckFiles.Count}")}, {stuckClock.Elapsed.TotalSeconds:F1}s");
+
+    // 35. A locked quarantine index at startup must not keep the real app from starting its monitors
+    var uiBin = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "SentinelGuard.UI", "bin", "Release"));
+    var uiSource = Directory.Exists(uiBin) ? Directory.GetFiles(uiBin, "SentinelGuard.exe", SearchOption.AllDirectories).FirstOrDefault() : null;
+    if (uiSource is null)
+    {
+        AssertCheck(false, "回歸 #35: 隔離索引被鎖定時仍啟動防護", "build SentinelGuard.sln -c Release first");
+    }
+    else
+    {
+        // A portable copy keeps its settings and logs inside the test folder
+        var uiDir = Path.Combine(tempRoot, "ui");
+        var uiSourceDir = Path.GetDirectoryName(uiSource)!;
+        foreach (var f in Directory.GetFiles(uiSourceDir, "*", SearchOption.AllDirectories))
+        {
+            var copy = Path.Combine(uiDir, Path.GetRelativePath(uiSourceDir, f));
+            Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+            File.Copy(f, copy);
+        }
+        File.WriteAllText(Path.Combine(uiDir, "portable.flag"), "");
+        var uiData = Path.Combine(uiDir, "data");
+        var uiVault = Path.Combine(uiData, "Quarantine");
+        var uiWatched = Path.Combine(tempRoot, "ui_watched");
+        Directory.CreateDirectory(uiVault);
+        Directory.CreateDirectory(uiWatched);
+        File.WriteAllText(Path.Combine(uiData, "settings.json"), JsonSerializer.Serialize(new AppSettings
+        {
+            MonitoredFolders = [uiWatched], AutoQuarantineEnabled = true, AutoQuarantineThreshold = 55,
+            AutoCheckAppUpdatesOnStartup = false, SilentAutoUpdateApp = false, AutoUpdateClamDbEnabled = false, EnableClamAv = false
+        }));
+        var uiIndex = Path.Combine(uiVault, "vault_index.json");
+        File.WriteAllText(uiIndex, "[]");
+        System.Diagnostics.Process ui;
+        using (new FileStream(uiIndex, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            ui = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(uiDir, "SentinelGuard.exe")) { UseShellExecute = false })!;
+            for (int i = 0; i < 60 && !ui.HasExited && ui.MainWindowHandle == 0; i++) { await Task.Delay(500); ui.Refresh(); }
+            await Task.Delay(3000);
+        }
+        // The index is readable again: a running file monitor now quarantines the self-test sample
+        var uiSample = EicarTestHelper.CreateBenignHeuristicTestScript(uiWatched);
+        for (int i = 0; i < 20 && File.Exists(uiSample); i++)
+        {
+            await Task.Delay(1000);
+        }
+        bool uiProtects = !File.Exists(uiSample) && Directory.GetFiles(uiVault, "*.sgq").Length == 1;
+        bool uiLogged = File.Exists(Path.Combine(uiData, "error.log"));
+        bool uiAlive = !ui.HasExited;
+        if (uiAlive) ui.Kill(entireProcessTree: true);
+        ui.WaitForExit(5000);
+        ui.Dispose();
+        AssertCheck(uiAlive && uiProtects && uiLogged, "回歸 #35: 隔離索引被鎖定時仍啟動防護",
+            $"alive={uiAlive}, monitorRunning={uiProtects}, logged={uiLogged}");
+    }
+
+    // 36. Two processes sharing one vault. File locks work the same between two instances in one process.
+    var sharedData = Path.Combine(tempRoot, "shared_vault");
+    var sharedFiles = Path.Combine(tempRoot, "shared_files");
+    Directory.CreateDirectory(sharedFiles);
+    var vaults = new[] { new QuarantineService(sharedData), new QuarantineService(sharedData) };
+    var sharedResults = await Task.WhenAll(vaults.Select((vault, v) => Task.Run(() =>
+        Enumerable.Range(0, 12).Select(i =>
+        {
+            var file = Path.Combine(sharedFiles, $"v{v}_{i}.txt");
+            File.WriteAllText(file, $"content {v} {i}");
+            return vault.QuarantineFile(new FileScanReport { FilePath = file });
+        }).ToList())));
+    var sharedOk = sharedResults.SelectMany(r => r).ToList();
+    var sharedIds = vaults[0].GetAllRecords().Select(r => r.Id).ToHashSet();
+    int lostRecords = sharedOk.Count(r => r.Success && !sharedIds.Contains(r.Record!.Id));
+    AssertCheck(sharedOk.All(r => r.Success) && lostRecords == 0 && sharedIds.Count == 24,
+        "回歸 #36a: 兩個執行個體同時隔離時不遺失任何紀錄",
+        $"ok={sharedOk.Count(r => r.Success)}/24, records={sharedIds.Count}, lost={lostRecords}");
+
+    // 36b. The vault stays locked by someone else -> a clear failure, and the original survives
+    var busyFile = Path.Combine(sharedFiles, "busy.txt");
+    File.WriteAllText(busyFile, "busy");
+    using (new FileStream(Path.Combine(vaults[0].VaultDirectory, "vault.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+    {
+        var busy = vaults[0].QuarantineFile(new FileScanReport { FilePath = busyFile });
+        var busyRestore = vaults[0].RestoreFile(sharedOk[0].Record?.Id ?? "");
+        AssertCheck(!busy.Success && !busyRestore.Success && File.Exists(busyFile) && vaults[0].GetAllRecords().Count == sharedIds.Count,
+            "回歸 #36b: 保險庫被佔用時回報失敗並保留原始檔案", busy.Message);
+    }
+
+    // 36c. A locked index is an error, never an empty vault
+    var sharedIndex = Path.Combine(vaults[0].VaultDirectory, "vault_index.json");
+    using (new FileStream(sharedIndex, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        var lockedIndex = vaults[0].QuarantineFile(new FileScanReport { FilePath = busyFile });
+        AssertCheck(!lockedIndex.Success && File.Exists(busyFile), "回歸 #36c: 隔離索引無法讀取時不當成空白索引", lockedIndex.Message);
+    }
+
+    // 37. A damaged index is recovered once, not copied again on every read
+    File.WriteAllText(sharedIndex, "{ truncated");
+    int recovered = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        recovered = vaults[0].GetAllRecords().Count;
+        await Task.Delay(1100); // the copies are named by second
+    }
+    int corruptCopies = Directory.GetFiles(vaults[0].VaultDirectory, "*.corrupt-*").Length;
+    AssertCheck(recovered == sharedIds.Count && corruptCopies == 1 && File.ReadAllText(sharedIndex).StartsWith('['),
+        "回歸 #37: 損毀的隔離索引只復原一次", $"records={recovered}, copies={corruptCopies}");
 }
 finally
 {
