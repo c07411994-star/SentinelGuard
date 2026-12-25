@@ -8,6 +8,13 @@ using SentinelGuard.Core.Engines.L3;
 using SentinelGuard.Core.Models;
 using SentinelGuard.Core.Services;
 
+// Relaunch target of the update swap test: record the arguments and exit
+if (Environment.GetEnvironmentVariable("SG_TEST_ARGS_FILE") is { Length: > 0 } argsFile)
+{
+    File.WriteAllText(argsFile, string.Join(' ', args));
+    Environment.Exit(0);
+}
+
 Console.OutputEncoding = Encoding.UTF8;
 Console.WriteLine("=== SentinelGuard End-to-End & Regression Verification ===");
 
@@ -708,7 +715,7 @@ try
     Directory.CreateDirectory(qsIndex); // a directory in its place makes every index write fail
     var (noIndexOk, noIndexMsg, _) = qs.QuarantineFile(new FileScanReport { FilePath = survivor });
     Directory.Delete(qsIndex);
-    AssertCheck(!noIndexOk && File.Exists(survivor) && File.ReadAllText(survivor) == "must survive",
+    AssertCheck(!noIndexOk && File.Exists(survivor) && File.ReadAllText(survivor) == "must survive" && qs.GetAllRecords().Count == 0,
         "回歸 #23a: 隔離索引寫入失敗時保留原始檔案", noIndexMsg);
 
     // 23b. Corrupted index -> recovered from backup, still restorable after another quarantine
@@ -813,8 +820,8 @@ try
         monitor.AlertRaised += a => sigmaSeen.TrySetResult(a);
         monitor.Start();
         await Task.Delay(1000);
-        var pingExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(pingExe, $"/c rem {marker} & ping -n 20 127.0.0.1 >nul")
+        var cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(cmdExe, $"/c ping -n 30 127.0.0.1 >nul & rem {marker}")
             { UseShellExecute = false, CreateNoWindow = true })!;
         await Task.WhenAny(sigmaSeen.Task, Task.Delay(10_000));
         bool seen = sigmaSeen.Task.IsCompletedSuccessfully;
@@ -859,8 +866,10 @@ try
             File.WriteAllText(Path.Combine(payload, f), "new");
         }
         File.WriteAllText(Path.Combine(payload, "rules", "r.yar"), "new");
-        var launcher = Path.Combine(target, "app.cmd");
-        File.WriteAllText(launcher, "@echo %*> \"%~dp0args.txt\"\r\n@exit\r\n");
+        // The relaunched "app" is a copy of this test executable, which records its arguments
+        foreach (var f in Directory.GetFiles(AppContext.BaseDirectory)) File.Copy(f, Path.Combine(target, Path.GetFileName(f)));
+        var launcher = Path.Combine(target, "SentinelGuard.Tests.exe");
+        var argsTxt = Path.Combine(target, "args.txt");
 
         var script = AppUpdateService.BuildSwapScript(new StagedAppUpdate
         {
@@ -871,12 +880,14 @@ try
         File.WriteAllText(bat, script, new UTF8Encoding(false));
 
         using var hold = lockTarget ? new FileStream(Path.Combine(target, "z.txt"), FileMode.Open, FileAccess.Read, FileShare.Read) : null;
-        using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-            Path.Combine(Environment.SystemDirectory, "cmd.exe"), $"/c \"\"{bat}\"\"") { UseShellExecute = false, CreateNoWindow = true })!;
+        var psi = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), $"/c \"\"{bat}\"\"")
+            { UseShellExecute = false, CreateNoWindow = true };
+        psi.Environment["SG_TEST_ARGS_FILE"] = argsTxt;
+        using var proc = System.Diagnostics.Process.Start(psi)!;
         await Task.WhenAny(proc.WaitForExitAsync(), Task.Delay(20_000));
-        for (int i = 0; i < 50 && !File.Exists(Path.Combine(target, "args.txt")); i++) await Task.Delay(100);
+        for (int i = 0; i < 100 && !File.Exists(argsTxt); i++) await Task.Delay(100);
         await Task.Delay(300);
-        return (target, !Directory.Exists(stage) && File.Exists(Path.Combine(target, "args.txt")));
+        return (target, !Directory.Exists(stage) && File.Exists(argsTxt));
     }
 
     var swapResults = await Task.WhenAll(RunSwapAsync("swap_ok", false), RunSwapAsync("swap_locked", true));
