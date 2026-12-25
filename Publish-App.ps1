@@ -56,9 +56,17 @@ if ($Version) { $versionArgs += "-p:Version=$Version" }
 
 # NuGet.Config has no sources on purpose: only this script may fetch Microsoft's runtime packs
 dotnet publish (Join-Path $ProjectRoot "SentinelGuard.UI/SentinelGuard.UI.csproj") `
-    -c Release -r win-x64 --self-contained false `
+    -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=false -p:DebugType=none `
     -p:SatelliteResourceLanguages=zh-Hant `
     -p:RestoreSources=https://api.nuget.org/v3/index.json `
     $versionArgs -o $publishDir
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失敗（結束代碼 $LASTEXITCODE）" }
+
+# Clients install this automatically, so an incomplete runtime must stop here
+$required = @(
+    "SentinelGuard.exe", "hostfxr.dll", "coreclr.dll", "PresentationNative_cor3.dll",
+    "rules/yara/sentinel_personal_threats.yar"
+)
+$missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $publishDir $_)) })
+if ($missing.Count -gt 0) { throw "發布結果缺少檔案：$($missing -join '、')" }
