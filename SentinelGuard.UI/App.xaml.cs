@@ -86,6 +86,13 @@ public partial class App : Application
             _showWindowEvent.Reset();
             return true;
         }
+        catch (UnauthorizedAccessException)
+        {
+            // These names exist but this process may not open them: the running instance was started as administrator
+            MessageBox.Show("SentinelGuard 已在執行中（以系統管理員身分啟動），請從系統匣圖示開啟。",
+                "SentinelGuard", MessageBoxButton.OK, MessageBoxImage.Information);
+            return false;
+        }
         catch
         {
             return true; // Never refuse to start protection because of a naming conflict
@@ -112,7 +119,7 @@ public partial class App : Application
         return version.Length > 0 ? version : null;
     }
 
-    private static void LogError(Exception? ex)
+    internal static void LogError(Exception? ex)
     {
         if (ex is null) return;
         try

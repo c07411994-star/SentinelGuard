@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using SentinelGuard.Core.Models;
@@ -15,6 +16,8 @@ public sealed class QuarantineService
     private readonly string _vaultDir;
     private readonly string _vaultDirFullWithSep;
     private readonly string _indexFile;
+    private readonly string _lockFile;
+    private static readonly TimeSpan VaultLockWait = TimeSpan.FromSeconds(5);
     private readonly object _lock = new();
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
@@ -25,6 +28,7 @@ public sealed class QuarantineService
         _vaultDir = Path.GetFullPath(Path.Combine(appDataDirectory, "Quarantine"));
         _vaultDirFullWithSep = Path.TrimEndingDirectorySeparator(_vaultDir) + Path.DirectorySeparatorChar;
         _indexFile = Path.Combine(_vaultDir, "vault_index.json");
+        _lockFile = Path.Combine(_vaultDir, "vault.lock");
         Directory.CreateDirectory(_vaultDir);
     }
 
@@ -32,7 +36,34 @@ public sealed class QuarantineService
     {
         lock (_lock)
         {
-            return LoadIndexUnsafe();
+            // The index is replaced in one step, so it can be read without the lock. Only repairing it needs the lock.
+            using var vaultLock = TryLockVault(TimeSpan.FromSeconds(1));
+            return LoadIndexUnsafe(mayRepair: vaultLock is not null);
+        }
+    }
+
+    /// <summary>
+    /// Excludes other processes from the vault while the index is read, changed and written: the one that writes
+    /// last would otherwise drop the other's record, and with it the only decryption key.
+    /// </summary>
+    private FileStream LockVault() => TryLockVault(VaultLockWait)
+        ?? throw new IOException("隔離保險庫正由另一個 SentinelGuard 使用中，請稍後再試。");
+
+    private FileStream? TryLockVault(TimeSpan wait)
+    {
+        var clock = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                Directory.CreateDirectory(_vaultDir);
+                return new FileStream(_lockFile, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (clock.Elapsed >= wait) return null;
+                Thread.Sleep(50);
+            }
         }
     }
 
@@ -99,6 +130,8 @@ public sealed class QuarantineService
                     encryptedSourceSize += read;
                 }
                 crypto.FlushFinalBlock();
+                // The original is deleted next, so the only other copy must not still be in the OS cache
+                dst.Flush(flushToDisk: true);
                 computedSha256 = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
             }
             finally
@@ -128,9 +161,10 @@ public sealed class QuarantineService
 
             lock (_lock)
             {
+                using var vaultLock = LockVault();
                 // The decryption key lives only in the index, so it must be on disk BEFORE the original is
                 // deleted. Otherwise a failed index write would destroy the user's file for good.
-                var list = LoadIndexUnsafe();
+                var list = LoadIndexUnsafe(mayRepair: true);
                 list.Insert(0, record);
                 SaveIndexUnsafe(list);
                 committed = true;
@@ -166,9 +200,22 @@ public sealed class QuarantineService
 
     public (bool Success, string Message) RestoreFile(string recordId, string? overrideDestination = null)
     {
+        try
+        {
+            return RestoreFileCore(recordId, overrideDestination);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"還原失敗: {ex.Message}");
+        }
+    }
+
+    private (bool Success, string Message) RestoreFileCore(string recordId, string? overrideDestination)
+    {
         lock (_lock)
         {
-            var list = LoadIndexUnsafe();
+            using var vaultLock = LockVault();
+            var list = LoadIndexUnsafe(mayRepair: true);
             var record = list.FirstOrDefault(r => r.Id == recordId);
             if (record is null)
             {
@@ -281,29 +328,35 @@ public sealed class QuarantineService
 
     public (bool Success, string Message) DeletePermanently(string recordId)
     {
+        try
+        {
+            return DeletePermanentlyCore(recordId);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"刪除失敗: {ex.Message}");
+        }
+    }
+
+    private (bool Success, string Message) DeletePermanentlyCore(string recordId)
+    {
         lock (_lock)
         {
-            var list = LoadIndexUnsafe();
+            using var vaultLock = LockVault();
+            var list = LoadIndexUnsafe(mayRepair: true);
             var record = list.FirstOrDefault(r => r.Id == recordId);
             if (record is null)
             {
                 return (false, "找不到指定的隔離紀錄。");
             }
 
-            try
+            if (IsPathInsideVault(record.VaultFilePath) && File.Exists(record.VaultFilePath))
             {
-                if (IsPathInsideVault(record.VaultFilePath) && File.Exists(record.VaultFilePath))
-                {
-                    File.Delete(record.VaultFilePath);
-                }
-                list.Remove(record);
-                SaveIndexUnsafe(list);
-                return (true, $"已永久刪除: {record.OriginalFileName}");
+                File.Delete(record.VaultFilePath);
             }
-            catch (Exception ex)
-            {
-                return (false, $"刪除失敗: {ex.Message}");
-            }
+            list.Remove(record);
+            SaveIndexUnsafe(list);
+            return (true, $"已永久刪除: {record.OriginalFileName}");
         }
     }
 
@@ -347,18 +400,30 @@ public sealed class QuarantineService
         catch { }
     }
 
-    private List<QuarantineRecord> LoadIndexUnsafe()
+    /// <param name="mayRepair">Only while holding the vault lock.</param>
+    private List<QuarantineRecord> LoadIndexUnsafe(bool mayRepair)
     {
         if (TryReadIndex(_indexFile, out var records)) return records;
 
-        // The index holds the only copy of every decryption key. Never let an unreadable index be silently
-        // replaced by an empty one: keep it for recovery and fall back to the last good backup.
-        if (File.Exists(_indexFile))
-        {
-            try { File.Copy(_indexFile, $"{_indexFile}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmss}", overwrite: true); } catch { }
-        }
+        bool recovered = TryReadIndex(IndexBackupFile, out records);
+        if (!mayRepair) return records;
 
-        return TryReadIndex(IndexBackupFile, out records) ? records : [];
+        // The index holds the only copy of every decryption key. Never let a damaged index be silently replaced:
+        // move it aside for recovery (or fail), and continue with the last good backup.
+        MoveDamagedAside(_indexFile);
+        if (!recovered)
+        {
+            MoveDamagedAside(IndexBackupFile);
+            return records;
+        }
+        // If this fails, the backup is still there for the next attempt
+        try { SaveIndexUnsafe(records); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return records;
+    }
+
+    private static void MoveDamagedAside(string path)
+    {
+        if (File.Exists(path)) File.Move(path, $"{path}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmssfff}");
     }
 
     private string IndexBackupFile => _indexFile + ".bak";
@@ -366,18 +431,17 @@ public sealed class QuarantineService
     private static bool TryReadIndex(string path, out List<QuarantineRecord> records)
     {
         records = [];
-        if (!File.Exists(path)) return false;
 
         string json;
         try
         {
             json = File.ReadAllText(path);
         }
-        catch (FileNotFoundException)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return false;
         }
-        // Any other I/O error (e.g. a transient lock) propagates: treating it as "no records" would lose keys.
+        // Any other I/O error (e.g. a lock or missing permission) propagates: treating it as "no records" would lose keys.
 
         try
         {
@@ -388,6 +452,22 @@ public sealed class QuarantineService
         catch (JsonException)
         {
             return false;
+        }
+    }
+
+    private void ReplaceIndex(string newIndex)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Move(newIndex, _indexFile, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (attempt < 10 && ex is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(50); // another process is reading the old index at this moment
+            }
         }
     }
 
@@ -404,7 +484,7 @@ public sealed class QuarantineService
                 stream.Write(System.Text.Encoding.UTF8.GetBytes(json));
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(tmpPath, _indexFile, overwrite: true);
+            ReplaceIndex(tmpPath);
             tmpPath = string.Empty;
 
             // Only after the index is committed, so the backup never holds a record whose quarantine failed
