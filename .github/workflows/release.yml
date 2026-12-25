@@ -10,14 +10,32 @@ permissions:
   contents: write
 
 jobs:
+  # A tag that is not vX.Y.Z would ship with another version number, and clients would reinstall it forever.
+  version:
+    runs-on: windows-latest
+    permissions: {}
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Check the version tag
+        id: tag
+        shell: pwsh
+        run: |
+          # Runs without a tag leave the version empty and use the one from the csproj
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cnotmatch '^v\d+\.\d+\.\d+$') { throw "Release tags must look like v1.2.3, got '$env:GITHUB_REF_NAME'" }
+            "version=$($env:GITHUB_REF_NAME.Substring(1))" >> $env:GITHUB_OUTPUT
+          }
+
   # Never publish a build the regression suite has not passed: clients install releases automatically.
   test:
+    needs: version
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
 
   build-windows:
-    needs: test
+    needs: [version, test]
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -30,11 +48,10 @@ jobs:
 
       - name: Publish Clean SentinelGuard App Bundle
         shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.version.outputs.version }}
         run: |
-          # Without a version tag the version from the csproj applies
-          $version = @{}
-          if ($env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)') { $version.Version = $Matches[1] }
-          ./Publish-App.ps1 -OutputDir release_stage @version
+          ./Publish-App.ps1 -OutputDir release_stage -Version $env:APP_VERSION
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
           Compress-Archive -Path release_stage\* -DestinationPath release_out\SentinelGuard-app.zip -Force
           $hash = (Get-FileHash "release_out\SentinelGuard-app.zip" -Algorithm SHA256).Hash.ToLowerInvariant()

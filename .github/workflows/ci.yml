@@ -89,14 +89,13 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           $publish = "$env:GITHUB_WORKSPACE\Publish-App.ps1"
-          New-Item -ItemType Directory not-ours | Out-Null
-          Set-Content not-ours\keep.txt 'keep'
-          $refused = $false
-          try { & $publish -OutputDir not-ours } catch { $refused = $true; "Refused as expected: $_" }
-          if (-not $refused -or -not (Test-Path not-ours\keep.txt)) { throw 'Publish-App.ps1 must leave a folder it did not create alone' }
           & $publish -OutputDir app
           # A second run must accept and replace its own output
           & $publish -OutputDir app
+
+      - name: Publish script leaves other folders alone
+        shell: powershell
+        run: .github/scripts/Test-PublishGuard.ps1 -PublishDir "$env:RUNNER_TEMP\app"
 
       - name: Upgrade from v1.0.4
         shell: pwsh

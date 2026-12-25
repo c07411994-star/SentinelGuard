@@ -15,12 +15,18 @@ New-Item -ItemType Directory -Path $work | Out-Null
 $release = 'https://github.com/c07411994-star/SentinelGuard/releases/download/v1.0.4'
 $oldZip = Join-Path $work 'SentinelGuard-app.zip'
 Invoke-WebRequest "$release/SentinelGuard-app.zip" -OutFile $oldZip
-Invoke-WebRequest "$release/SentinelGuard-app.zip.sha256" -OutFile "$oldZip.sha256"
-$expected = (-split (Get-Content "$oldZip.sha256" -Raw))[0]
-if ((Get-FileHash $oldZip -Algorithm SHA256).Hash -ne $expected) { throw 'The v1.0.4 archive does not match its SHA-256' }
+$oldZipHash = '00225c6489f66e0bb737e58be02bd5ed6fbd241551603a63d502edfa58dc0df2'
+if ((Get-FileHash $oldZip -Algorithm SHA256).Hash -ne $oldZipHash) { throw 'The v1.0.4 archive does not match its SHA-256' }
 
 function Assert([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
+}
+
+function Assert-NoErrorLog([string]$Path) {
+    if (Test-Path $Path) {
+        Get-Content $Path | Out-Host
+        throw "the app logged an error to $Path"
+    }
 }
 
 function Test-Upgrade([string]$Name, [switch]$Portable) {
@@ -59,6 +65,11 @@ function Test-Upgrade([string]$Name, [switch]$Portable) {
         Assert ($null -ne $clr) "no .NET runtime was loaded (window '$($p.MainWindowTitle)')"
         Assert ($clr.FileName -eq (Join-Path $installDir 'coreclr.dll')) "the runtime came from $($clr.FileName)"
         Assert ($clr.FileVersionInfo.FileMajorPart -eq 10) "the runtime is version $($clr.FileVersionInfo.FileVersion)"
+        # Some startup work only fails after the window is up
+        Start-Sleep -Seconds 5
+        Assert (-not $p.HasExited) "the app exited with code $($p.ExitCode) after its window opened"
+        $dataDir = if ($Portable) { Join-Path $installDir 'data' } else { Join-Path $env:LOCALAPPDATA 'SentinelGuard' }
+        Assert-NoErrorLog (Join-Path $dataDir 'error.log')
         for ($i = 0; $i -lt $userFiles.Count; $i++) {
             Assert ((Test-Path $userFiles[$i]) -and (Get-FileHash $userFiles[$i]).Hash -eq $before[$i]) "$($userFiles[$i]) was lost or changed"
         }

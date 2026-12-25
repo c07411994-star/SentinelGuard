@@ -15,21 +15,20 @@ param(
 # Must also run on Windows PowerShell 5.1: keep the UTF-8 BOM on this file
 $ErrorActionPreference = "Stop"
 $ProjectRoot = $PSScriptRoot
-$publishDir = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($OutputDir).TrimEnd('\', '/')
+$publishDir = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($OutputDir)
+if ($publishDir -eq [IO.Path]::GetPathRoot($publishDir)) { throw "輸出路徑不能是磁碟機根目錄：$publishDir" }
+$publishDir = $publishDir.TrimEnd('\', '/')
 
 # Lists the files a publish would not have put there: anything that is neither in the folder's own
 # deps.json nor a rule file of this repository. An installed copy with user data is therefore refused.
 function Get-ForeignFile([string]$Directory) {
     $known = @("SentinelGuard.exe", "SentinelGuard.deps.json", "SentinelGuard.runtimeconfig.json")
-    $depsPath = Join-Path $Directory "SentinelGuard.deps.json"
-    if (Test-Path -LiteralPath $depsPath) {
-        $deps = Get-Content -LiteralPath $depsPath -Raw | ConvertFrom-Json
-        foreach ($target in $deps.targets.PSObject.Properties) {
-            foreach ($package in $target.Value.PSObject.Properties) {
-                foreach ($kind in "runtime", "native", "resources") {
-                    $files = $package.Value.$kind
-                    if ($files) { $known += $files.PSObject.Properties | ForEach-Object { $_.Name } }
-                }
+    $deps = Get-Content -LiteralPath (Join-Path $Directory "SentinelGuard.deps.json") -Raw | ConvertFrom-Json
+    foreach ($target in $deps.targets.PSObject.Properties) {
+        foreach ($package in $target.Value.PSObject.Properties) {
+            foreach ($kind in "runtime", "native", "resources") {
+                $files = $package.Value.$kind
+                if ($files) { $known += $files.PSObject.Properties | ForEach-Object { $_.Name } }
             }
         }
     }
@@ -44,11 +43,22 @@ function Get-ForeignFile([string]$Directory) {
 
 if (Test-Path -LiteralPath $publishDir -PathType Leaf) { throw "輸出路徑是檔案，不是資料夾：$publishDir" }
 if (Test-Path -LiteralPath $publishDir) {
-    $foreign = @(Get-ForeignFile $publishDir)
-    if ($foreign.Count -gt 0) {
-        throw "輸出資料夾含有不是由發布產生的檔案（例如 $($foreign[0])），為避免誤刪已停止。請改用其他資料夾，或自行清空：$publishDir"
+    $advice = "為避免誤刪已停止。請改用其他資料夾，或自行清空：$publishDir"
+    # A link could lead the cleanup to files that live somewhere else
+    $items = @(Get-Item -LiteralPath $publishDir -Force) + @(Get-ChildItem -LiteralPath $publishDir -Recurse -Force)
+    $links = @($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
+    if ($links.Count -gt 0) { throw "輸出資料夾是連結或含有連結（$($links[0].FullName)），$advice" }
+
+    if ($items.Count -gt 1) {
+        foreach ($name in "SentinelGuard.exe", "SentinelGuard.deps.json") {
+            if (-not (Test-Path -LiteralPath (Join-Path $publishDir $name) -PathType Leaf)) {
+                throw "輸出資料夾不是空的，也不是先前的發布結果（沒有 $name），$advice"
+            }
+        }
+        $foreign = @(Get-ForeignFile $publishDir)
+        if ($foreign.Count -gt 0) { throw "輸出資料夾含有不是由發布產生的檔案（例如 $($foreign[0])），$advice" }
+        Get-ChildItem -LiteralPath $publishDir -Force | Remove-Item -Recurse -Force
     }
-    Get-ChildItem -LiteralPath $publishDir -Force | Remove-Item -Recurse -Force
 }
 
 $versionArgs = @()
