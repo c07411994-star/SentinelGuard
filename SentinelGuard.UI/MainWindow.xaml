@@ -864,7 +864,7 @@
                             <CheckBox x:Name="OptYaraX" Content="啟用 VirusTotal YARA-X 預編譯規則掃描（22 條規則）" Margin="0,0,0,9"/>
                             <CheckBox x:Name="OptClamAv" Content="啟用 ClamAV 官方病毒庫掃描" Margin="0,0,0,9"/>
                             <CheckBox x:Name="OptClamFallback" Content="clamd 未啟動時改用 clamscan 單檔離線模式（較慢）" Margin="0,0,0,9"/>
-                            <CheckBox x:Name="OptCloudHash" Content="啟用僅傳雜湊雲端查詢（只送 SHA-256 給 MalwareBazaar / VT，不上傳原檔）" Margin="0,0,0,9"/>
+                            <CheckBox x:Name="OptCloudHash" Content="啟用僅傳雜湊雲端查詢（只送 SHA-256 給 MalwareBazaar / VT，不上傳原檔；需填寫下方金鑰）" Margin="0,0,0,9"/>
                             <CheckBox x:Name="OptAutoCheckAppUpdate" Content="啟動時自動檢查 GitHub 新版主程式" Margin="0,0,0,14"/>
 
                             <Grid Margin="0,0,0,10">
@@ -883,6 +883,15 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="VirusTotal API Key（選填）" VerticalAlignment="Center" FontSize="12.5" Foreground="{StaticResource TextSecondary}"/>
                                 <TextBox Grid.Column="1" x:Name="TxtVtApiKey" Padding="10,6"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="165"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="abuse.ch Auth-Key（選填）" VerticalAlignment="Center" FontSize="12.5" Foreground="{StaticResource TextSecondary}"/>
+                                <TextBox Grid.Column="1" x:Name="TxtAbuseChAuthKey" Padding="10,6" ToolTip="MalwareBazaar 雜湊查詢所需，可於 auth.abuse.ch 免費申請"/>
                             </Grid>
 
                             <WrapPanel Margin="0,4,0,14" VerticalAlignment="Center">
